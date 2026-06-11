@@ -1,0 +1,939 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { MAX_GRID_TEXT, MAX_EXPORT, MAX_RENDER } from './constants.js';
+import { UserError, check, must } from './errors.js';
+import { toHex } from './color.js';
+import { PRESET_NAMES } from './palette.js';
+import { encodeGrid } from './grid.js';
+import { resolveRegion } from './geometry.js';
+import {
+  createStore, createDocument, getDoc, getCel, resolveLayer, resolveFrame,
+  withEdit, undo, redo, setCheckpoint, getCheckpoint, celKey,
+} from './store.js';
+import * as edits from './edits.js';
+import {
+  compositeDoc, flattenIndices, checkerUnder, scaleNearest, imgFromIndices,
+  renderView, renderPatch, renderThumb, renderDiff, renderStrip, renderWindow,
+  renderLint, renderReference, toPngB64, toPngBuffer, chrome, clampScale,
+} from './render/render.js';
+import { encodeGif } from './render/gif.js';
+import { decodePng, boxResample, medianCut, mapToPalette } from './quantize.js';
+import { runLint, ALL_RULES } from './lint.js';
+import { buildAsepriteJson } from './aseprite.js';
+import { saveDocument, deleteDocument, loadStore, saveReference } from './persist.js';
+
+/** @typedef {import('./types.js').Doc} Doc */
+/** @typedef {import('./types.js').Store} Store */
+/** @typedef {import('./types.js').Rect} Rect */
+/** @typedef {{type: 'text', text: string} | {type: 'image', data: string, mimeType: string}} ContentBlock */
+
+/** @param {string} t @returns {ContentBlock} */
+const text = (t) => ({ type: 'text', text: t });
+/** @param {import('./types.js').Img} i @returns {ContentBlock} */
+const png = (i) => ({ type: 'image', data: toPngB64(i), mimeType: 'image/png' });
+/** @param {ContentBlock[]} content */
+const ok = (...content) => ({ content });
+
+/**
+ * Build the MCP server. When `dataDir` is given, existing documents are
+ * loaded from it and every successful mutation is written through.
+ * @param {{dataDir?: string, store?: Store}} [opts]
+ * @returns {{server: McpServer, store: Store}}
+ */
+export function buildServer(opts = {}) {
+  const store = opts.store ?? createStore();
+  const dataDir = opts.dataDir;
+  if (dataDir) loadStore(dataDir, store);
+
+  const server = new McpServer({ name: 'pixel-mcp', version: '0.1.0' });
+
+  /** @param {Doc} doc */
+  const save = (doc) => {
+    if (dataDir) saveDocument(dataDir, doc);
+  };
+
+  /**
+   * @param {string} name
+   * @param {string} description
+   * @param {Record<string, import('zod').ZodTypeAny>} shape
+   * @param {(args: any) => ContentBlock[] | Promise<ContentBlock[]>} handler
+   */
+  const reg = (name, description, shape, handler) => {
+    server.registerTool(name, { description, inputSchema: shape }, /** @type {any} */ (
+      /** @param {any} args */
+      async (args) => {
+        try {
+          return ok(...(await handler(args ?? {})));
+        } catch (e) {
+          if (e instanceof UserError) {
+            return { content: [text(e.message)], isError: true };
+          }
+          console.error(`pixel-mcp: internal error in ${name}:`, e);
+          return {
+            content: [text(`Internal error in ${name}: ${e instanceof Error ? e.message : e}`)],
+            isError: true,
+          };
+        }
+      }
+    ));
+  };
+
+  // Shared schema fragments -------------------------------------------------
+  const zDoc = z.string().describe('Document id');
+  const zFrame = z.number().int().min(0).optional().describe('Frame index, 0-based (default: active frame)');
+  const zLayer = z.string().optional().describe('Layer id or name (default: active layer)');
+  const zIndex = z.number().int().min(0).describe('Palette index');
+  const zRender = z.boolean().optional().describe('Include a render of the change (default true)');
+  const zClip = z.boolean().optional().describe('Silently discard out-of-bounds pixels instead of rejecting (default false)');
+  const zIgnoreSym = z.boolean().optional().describe('Skip symmetry mirroring for this call (default false)');
+  const zRect = z.object({
+    x: z.number().int(), y: z.number().int(),
+    w: z.number().int().min(1), h: z.number().int().min(1),
+  });
+  const zRegion = z.object({
+    rect: zRect.optional(),
+    pixels: z.array(z.object({ x: z.number().int(), y: z.number().int() })).optional(),
+    selection: z.string().optional().describe('Name of a saved selection'),
+  }).describe("Region: exactly one of 'rect', 'pixels', or 'selection'");
+
+  /** Common editing-tool params. */
+  const editShape = {
+    doc_id: zDoc,
+    layer: zLayer,
+    frame: zFrame,
+    clip: zClip,
+    ignore_symmetry: zIgnoreSym,
+    render: zRender,
+  };
+
+  /** @param {any} a @returns {{clip?: boolean, ignoreSymmetry?: boolean, frame?: number, layer?: string}} */
+  const editOpts = (a) => ({ clip: a.clip, ignoreSymmetry: a.ignore_symmetry, frame: a.frame, layer: a.layer });
+
+  /**
+   * Standard response for editing tools: summary line + patch render.
+   * @param {Doc} doc
+   * @param {string} opName
+   * @param {edits.EditResult} res
+   * @param {any} args
+   * @param {string} [extra]
+   * @returns {ContentBlock[]}
+   */
+  const editResponse = (doc, opName, res, args, extra = '') => {
+    const bboxTxt = res.bbox ? ` bbox=(${res.bbox.x},${res.bbox.y} ${res.bbox.w}x${res.bbox.h})` : '';
+    const parts = [text(`${opName}: ${res.changed} pixel${res.changed === 1 ? '' : 's'} changed.${bboxTxt}${extra ? ` ${extra}` : ''}`)];
+    if (args.render !== false && res.bbox) {
+      parts.push(png(renderPatch(doc, resolveFrame(doc, args.frame), res.bbox)));
+    }
+    return parts;
+  };
+
+  /** @param {Doc} doc */
+  const describeText = (doc) => {
+    const usage = new Array(doc.palette.length).fill(0);
+    for (let f = 0; f < doc.frames.length; f++) {
+      for (const layer of doc.layers) {
+        const cel = getCel(doc, f, layer.id);
+        for (let i = 0; i < cel.length; i++) usage[cel[i]]++;
+      }
+    }
+    const lines = [
+      `${doc.id}: ${doc.width}x${doc.height}, ${doc.frames.length} frame(s), symmetry=${doc.symmetry}, active layer=${doc.activeLayerId}, active frame=${doc.activeFrame}`,
+      `palette (${doc.palette.length}):`,
+      ...doc.palette.map((c, i) =>
+        `  ${i}: ${i === 0 ? 'transparent' : toHex(c)}${c.name && i !== 0 ? ` "${c.name}"` : ''}${c.ramp ? ` ramp=${c.ramp}` : ''} used=${usage[i]}`),
+      `layers (bottom to top):`,
+      ...doc.layers.map((l, i) =>
+        `  ${i}: ${l.id} "${l.name}"${l.visible ? '' : ' hidden'}${l.locked ? ' LOCKED' : ''}${l.opacity !== 255 ? ` opacity=${l.opacity}` : ''}`),
+      `frames: ${doc.frames.map((f, i) => `${i}(${f.durationMs}ms)`).join(' ')}`,
+    ];
+    if (doc.stamps.size) lines.push(`stamps: ${[...doc.stamps.keys()].join(', ')}`);
+    if (doc.selections.size) lines.push(`selections: ${[...doc.selections.keys()].join(', ')}`);
+    if (doc.checkpoints.size) lines.push(`checkpoints: ${[...doc.checkpoints.keys()].join(', ')}`);
+    lines.push(`undo depth: ${doc.undoStack.length}, redo: ${doc.redoStack.length}`);
+    return lines.join('\n');
+  };
+
+  // --------------------------------------------------------------------------
+  // Document lifecycle
+  // --------------------------------------------------------------------------
+
+  reg('create_document',
+    `Create a new pixel art document. Palette is a preset name (${PRESET_NAMES.join(', ')}) or a list of hex colors; index 0 is always transparent.`,
+    {
+      width: z.number().int().min(1).max(256),
+      height: z.number().int().min(1).max(256),
+      palette: z.union([z.string(), z.array(z.string())]).optional()
+        .describe('Preset name or list of hex colors (default: pico8)'),
+    },
+    (a) => {
+      const doc = createDocument(store, { width: a.width, height: a.height, palette: a.palette ?? 'pico8' });
+      save(doc);
+      return [text(`Created ${doc.id} (${doc.width}x${doc.height}, ${doc.palette.length} palette entries).\n${describeText(doc)}`)];
+    });
+
+  reg('open_document',
+    'Import a PNG image (base64) as a new document, quantizing to at most max_colors colors. Max 256x256.',
+    {
+      png_base64: z.string().describe('PNG file content, base64-encoded'),
+      max_colors: z.number().int().min(1).max(63).optional().describe('Max palette colors (default 16)'),
+    },
+    (a) => {
+      const { w, h, rgba } = decodePng(Buffer.from(a.png_base64, 'base64'));
+      check(w <= 256 && h <= 256, `Image is ${w}x${h}; the maximum canvas is 256x256.`);
+      const maxColors = a.max_colors ?? 16;
+      /** @type {Map<string, number>} color -> frequency */
+      const freq = new Map();
+      for (let i = 0; i < rgba.length; i += 4) {
+        if (rgba[i + 3] < 128) continue;
+        const key = `${rgba[i]},${rgba[i + 1]},${rgba[i + 2]}`;
+        freq.set(key, (freq.get(key) ?? 0) + 1);
+      }
+      /** @type {Array<[number, number, number]>} */
+      let colors;
+      if (freq.size <= maxColors) {
+        colors = [...freq.entries()]
+          .sort((x, y) => y[1] - x[1])
+          .map(([k]) => /** @type {[number, number, number]} */ (k.split(',').map(Number)));
+      } else {
+        colors = medianCut(rgba, maxColors);
+      }
+      check(colors.length > 0, 'The image has no opaque pixels to import.');
+      const hexes = colors.map(([r, g, b]) => toHex({ r, g, b, a: 255 }));
+      const doc = createDocument(store, { width: w, height: h, palette: hexes });
+      const indices = mapToPalette(rgba, w, h, doc.palette);
+      doc.cels.set(celKey(doc.frames[0].id, doc.layers[0].id), indices);
+      save(doc);
+      const quantized = freq.size > maxColors ? ` (quantized from ${freq.size} colors)` : '';
+      return [
+        text(`Imported as ${doc.id}: ${w}x${h}, ${colors.length} colors${quantized}.`),
+        png(renderView(doc).img),
+      ];
+    });
+
+  reg('export',
+    'Export the document. png: one frame, true transparency. gif: all frames animated. aseprite_json: JSON with embedded spritesheet.',
+    {
+      doc_id: zDoc,
+      format: z.enum(['png', 'gif', 'aseprite_json']),
+      scale: z.number().int().min(1).optional().describe('Nearest-neighbor scale factor (default 4; png/gif only)'),
+      frame: zFrame,
+      loop: z.boolean().optional().describe('gif only: loop forever (default true)'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const requested = a.scale ?? 4;
+      const maxSide = Math.max(doc.width, doc.height);
+      const scale = Math.min(requested, Math.max(1, Math.floor(MAX_EXPORT / maxSide)));
+      const note = scale < requested ? ` (scale clamped to ${scale} to stay under ${MAX_EXPORT}px)` : '';
+      if (a.format === 'png') {
+        const frame = resolveFrame(doc, a.frame);
+        const img = scaleNearest(compositeDoc(doc, frame), scale);
+        return [text(`PNG export of frame ${frame} at ${scale}x (${img.w}x${img.h}).${note}`), png(img)];
+      }
+      if (a.format === 'gif') {
+        const frames = doc.frames.map((_, i) => scaleNearest(compositeDoc(doc, i), scale));
+        const delays = doc.frames.map((f) => f.durationMs);
+        const bytes = encodeGif(frames, delays, { loop: a.loop ?? true, transparent: true });
+        return [
+          text(`GIF export: ${doc.frames.length} frame(s) at ${scale}x.${note}`),
+          { type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: 'image/gif' },
+        ];
+      }
+      return [text(buildAsepriteJson(doc))];
+    });
+
+  reg('resize_canvas',
+    'Resize the canvas. Existing content is placed according to the anchor; new area is transparent. Clears saved selections.',
+    {
+      doc_id: zDoc,
+      width: z.number().int().min(1).max(256),
+      height: z.number().int().min(1).max(256),
+      anchor: z.enum(['top_left', 'top', 'top_right', 'left', 'center', 'right', 'bottom_left', 'bottom', 'bottom_right'])
+        .optional().describe('Where existing content sits in the new canvas (default center)'),
+      render: zRender,
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => edits.opResizeCanvas(doc, { width: a.width, height: a.height, anchor: a.anchor }));
+      save(doc);
+      const parts = [text(`Canvas resized to ${doc.width}x${doc.height} (anchor ${a.anchor ?? 'center'}).`)];
+      if (a.render !== false) parts.push(png(renderView(doc, { frameIndex: doc.activeFrame }).img));
+      return parts;
+    });
+
+  reg('undo', 'Undo the last edit(s).',
+    { doc_id: zDoc, steps: z.number().int().min(1).optional().describe('How many edits to undo (default 1)'), render: zRender },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const done = undo(doc, a.steps ?? 1);
+      save(doc);
+      const parts = [text(`Undid ${done} step(s). ${doc.undoStack.length} undo / ${doc.redoStack.length} redo remaining.`)];
+      if (a.render !== false) parts.push(png(chrome(renderThumb(doc, doc.activeFrame, 256))));
+      return parts;
+    });
+
+  reg('redo', 'Redo previously undone edit(s).',
+    { doc_id: zDoc, steps: z.number().int().min(1).optional().describe('How many edits to redo (default 1)'), render: zRender },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const done = redo(doc, a.steps ?? 1);
+      save(doc);
+      const parts = [text(`Redid ${done} step(s). ${doc.undoStack.length} undo / ${doc.redoStack.length} redo remaining.`)];
+      if (a.render !== false) parts.push(png(chrome(renderThumb(doc, doc.activeFrame, 256))));
+      return parts;
+    });
+
+  reg('describe', 'Full document state: size, palette with usage counts, layers, frames, symmetry, stamps, selections.',
+    { doc_id: zDoc },
+    (a) => [text(describeText(getDoc(store, a.doc_id)))]);
+
+  reg('list_documents', 'List all open documents.', {},
+    () => {
+      if (store.docs.size === 0) return [text('No documents. Use create_document or open_document.')];
+      return [text([...store.docs.values()]
+        .map((d) => `${d.id}: ${d.width}x${d.height}, ${d.frames.length} frame(s), ${d.layers.length} layer(s)`)
+        .join('\n'))];
+    });
+
+  reg('delete_document', 'Permanently delete a document from memory and disk. Cannot be undone.',
+    { doc_id: zDoc },
+    (a) => {
+      getDoc(store, a.doc_id);
+      store.docs.delete(a.doc_id);
+      if (dataDir) deleteDocument(dataDir, a.doc_id);
+      return [text(`Deleted ${a.doc_id}.`)];
+    });
+
+  reg('set_symmetry',
+    'Set the document symmetry mode. While set, drawing and region tools mirror writes across the canvas center automatically.',
+    { doc_id: zDoc, mode: z.enum(['none', 'vertical', 'horizontal', 'both']).describe('vertical mirrors left-right; horizontal mirrors top-bottom') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => { doc.symmetry = a.mode; });
+      save(doc);
+      return [text(`Symmetry set to ${a.mode}.`)];
+    });
+
+  reg('set_active_layer', 'Set the default target layer for editing tools.',
+    { doc_id: zDoc, layer: z.string().describe('Layer id or name') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const layer = resolveLayer(doc, a.layer);
+      doc.activeLayerId = layer.id;
+      save(doc);
+      return [text(`Active layer is now ${layer.id} ("${layer.name}").`)];
+    });
+
+  reg('set_active_frame', 'Set the default target frame for editing tools.',
+    { doc_id: zDoc, frame: z.number().int().min(0) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      doc.activeFrame = resolveFrame(doc, a.frame);
+      save(doc);
+      return [text(`Active frame is now ${doc.activeFrame}.`)];
+    });
+
+  reg('checkpoint', 'Label the current state for later comparison with view_diff.',
+    { doc_id: zDoc, label: z.string() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      setCheckpoint(doc, a.label);
+      return [text(`Checkpoint '${a.label}' saved. Compare later with view_diff.`)];
+    });
+
+  // --------------------------------------------------------------------------
+  // Palette
+  // --------------------------------------------------------------------------
+
+  reg('set_palette_color', 'Change the color (and optionally name) of a palette entry. All pixels using the index update visually.',
+    { doc_id: zDoc, index: zIndex, hex: z.string(), name: z.string().optional(), render: zRender },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => edits.opSetPaletteColor(doc, { index: a.index, hex: a.hex, name: a.name }));
+      save(doc);
+      const c = doc.palette[a.index];
+      const parts = [text(`Palette ${a.index} is now ${toHex(c)}${c.name ? ` "${c.name}"` : ''}.`)];
+      if (a.render !== false) parts.push(png(chrome(renderThumb(doc, doc.activeFrame, 256))));
+      return parts;
+    });
+
+  reg('add_palette_color', 'Append a color to the palette. Fails when the palette is full (64 entries).',
+    { doc_id: zDoc, hex: z.string(), name: z.string().optional() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const index = withEdit(doc, () => edits.opAddPaletteColor(doc, { hex: a.hex, name: a.name }));
+      save(doc);
+      return [text(`Added ${toHex(doc.palette[index])} as palette index ${index}.`)];
+    });
+
+  reg('remove_palette_color', 'Delete a palette entry, remapping its pixels to remap_to. Higher indices shift down by one.',
+    { doc_id: zDoc, index: zIndex, remap_to: zIndex.describe('Palette index existing pixels are remapped to'), render: zRender },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const remapped = withEdit(doc, () => edits.opRemovePaletteColor(doc, { index: a.index, remapTo: a.remap_to }));
+      save(doc);
+      const parts = [text(`Removed palette ${a.index}; ${remapped} pixel(s) remapped. Palette now has ${doc.palette.length} entries; indices above ${a.index} shifted down by 1.`)];
+      if (a.render !== false) parts.push(png(chrome(renderThumb(doc, doc.activeFrame, 256))));
+      return parts;
+    });
+
+  reg('swap_palette_indices', 'Swap two palette entries and all pixel references to them. The image looks unchanged.',
+    { doc_id: zDoc, a: zIndex, b: zIndex },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => edits.opSwapPaletteIndices(doc, { a: a.a, b: a.b }));
+      save(doc);
+      return [text(`Swapped palette indices ${a.a} and ${a.b} (colors and pixels).`)];
+    });
+
+  reg('generate_ramp',
+    'Append a shading ramp built around a base color (dark to light). Shadows hue-shift toward cool, highlights toward warm.',
+    {
+      doc_id: zDoc,
+      base_hex: z.string(),
+      steps: z.number().int().min(2).max(16),
+      hue_shift: z.number().min(0).max(60).optional().describe('Degrees of hue rotation per step (default 12)'),
+      name: z.string().optional().describe('Ramp tag and name prefix'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const r = withEdit(doc, () => edits.opGenerateRamp(doc, { baseHex: a.base_hex, steps: a.steps, hueShift: a.hue_shift, name: a.name }));
+      save(doc);
+      const swatches = doc.palette.slice(r.first, r.last + 1).map((c, i) => `${r.first + i}=${toHex(c)}`).join(' ');
+      return [text(`Ramp '${r.name}' added at indices ${r.first}-${r.last}: ${swatches}`)];
+    });
+
+  reg('replace_color', 'Replace every pixel of one palette index with another on a layer (palette untouched). Optionally restricted to a region.',
+    { doc_id: zDoc, from_index: zIndex, to_index: zIndex, region: zRegion.optional(), layer: zLayer, frame: zFrame, render: zRender },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opReplaceColor(doc, { from: a.from_index, to: a.to_index, region: a.region, layer: a.layer, frame: a.frame }));
+      save(doc);
+      return editResponse(doc, 'replace_color', res, a);
+    });
+
+  // --------------------------------------------------------------------------
+  // Drawing primitives
+  // --------------------------------------------------------------------------
+
+  reg('set_pixels', 'Set individual pixels to palette indices.',
+    { ...editShape, pixels: z.array(z.object({ x: z.number().int(), y: z.number().int(), index: zIndex })).min(1) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opSetPixels(doc, { pixels: a.pixels, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'set_pixels', res, a);
+    });
+
+  reg('line', 'Draw a Bresenham line. no_doubles removes L-shaped double pixels for pixel-perfect diagonals.',
+    {
+      ...editShape,
+      x1: z.number().int(), y1: z.number().int(), x2: z.number().int(), y2: z.number().int(),
+      index: zIndex, no_doubles: z.boolean().optional(),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opLine(doc, { x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2, index: a.index, noDoubles: a.no_doubles, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'line', res, a);
+    });
+
+  reg('rect', 'Draw a rectangle (outline or filled).',
+    { ...editShape, x: z.number().int(), y: z.number().int(), w: z.number().int().min(1), h: z.number().int().min(1), index: zIndex, filled: z.boolean() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opRect(doc, { x: a.x, y: a.y, w: a.w, h: a.h, index: a.index, filled: a.filled, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'rect', res, a);
+    });
+
+  reg('ellipse', 'Draw an ellipse centered at (cx,cy) with radii rx,ry (outline or filled).',
+    { ...editShape, cx: z.number().int(), cy: z.number().int(), rx: z.number().int().min(0), ry: z.number().int().min(0), index: zIndex, filled: z.boolean() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opEllipse(doc, { cx: a.cx, cy: a.cy, rx: a.rx, ry: a.ry, index: a.index, filled: a.filled, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'ellipse', res, a);
+    });
+
+  reg('flood_fill', 'Flood fill from a seed pixel. contiguous=false recolors every pixel that matches the seed color.',
+    { ...editShape, x: z.number().int(), y: z.number().int(), index: zIndex, contiguous: z.boolean().optional().describe('Default true') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opFloodFill(doc, { x: a.x, y: a.y, index: a.index, contiguous: a.contiguous, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'flood_fill', res, a);
+    });
+
+  reg('outline', "Draw a 1px border around all non-transparent pixels of the layer (or region). 'outside' draws into transparent pixels; 'inside' onto the shape's edge.",
+    { ...editShape, region: zRegion.optional(), index: zIndex, mode: z.enum(['outside', 'inside']) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opOutline(doc, { region: a.region, index: a.index, mode: a.mode, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'outline', res, a);
+    });
+
+  reg('paste_grid',
+    "Bulk-write a region from grid text (one char per pixel, '.'=transparent, then 1-9, a-z, A-Z, '#', '@' for palette indices 1-63; rows top to bottom). The workhorse for blocking in shapes.",
+    {
+      ...editShape,
+      x: z.number().int().describe('Left edge of where the grid lands'),
+      y: z.number().int().describe('Top edge of where the grid lands'),
+      grid_text: z.string().describe('Rows of palette-index characters, one line per row'),
+      skip_transparent: z.boolean().optional().describe("Treat '.' as skip-pixel instead of write-transparent (default false)"),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opPasteGrid(doc, { x: a.x, y: a.y, gridText: a.grid_text, skipTransparent: a.skip_transparent, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'paste_grid', res, a, `(grid was ${res.w}x${res.h})`);
+    });
+
+  // --------------------------------------------------------------------------
+  // Region operations
+  // --------------------------------------------------------------------------
+
+  reg('copy_region', 'Copy a region into a named stamp for later paste_stamp.',
+    { doc_id: zDoc, region: zRegion, name: z.string(), layer: zLayer, frame: zFrame },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = edits.opCopyRegion(doc, { region: a.region, name: a.name, cut: false, layer: a.layer, frame: a.frame });
+      save(doc);
+      return [text(`Stamp '${a.name}' stored (${res.stampW}x${res.stampH}).`)];
+    });
+
+  reg('cut_region', 'Copy a region into a named stamp and clear it from the layer.',
+    { ...editShape, region: zRegion, name: z.string() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opCopyRegion(doc, { region: a.region, name: a.name, cut: true, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'cut_region', res, a, `Stamp '${a.name}' stored (${res.stampW}x${res.stampH}).`);
+    });
+
+  reg('paste_stamp', 'Paste a named stamp with optional flips and rotation. Transparent stamp pixels are skipped by default.',
+    {
+      ...editShape,
+      name: z.string(),
+      x: z.number().int(), y: z.number().int(),
+      flip_h: z.boolean().optional(), flip_v: z.boolean().optional(),
+      rotate: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).optional(),
+      skip_transparent: z.boolean().optional().describe('Default true'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opPasteStamp(doc, {
+        name: a.name, x: a.x, y: a.y, flipH: a.flip_h, flipV: a.flip_v,
+        rotate: a.rotate, skipTransparent: a.skip_transparent, ...editOpts(a),
+      }));
+      save(doc);
+      return editResponse(doc, 'paste_stamp', res, a);
+    });
+
+  reg('move_region', 'Move a region by (dx,dy), clearing its old location.',
+    { ...editShape, region: zRegion, dx: z.number().int(), dy: z.number().int() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opMoveRegion(doc, { region: a.region, dx: a.dx, dy: a.dy, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'move_region', res, a);
+    });
+
+  reg('mirror_region', 'Mirror a region in place across its own bounding-box axis.',
+    { ...editShape, region: zRegion, axis: z.enum(['vertical', 'horizontal']).describe('vertical flips left-right') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opMirrorRegion(doc, { region: a.region, axis: a.axis, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'mirror_region', res, a);
+    });
+
+  reg('shift_layer', 'Translate the whole layer by (dx,dy), optionally wrapping around the edges.',
+    { doc_id: zDoc, layer: zLayer, frame: zFrame, dx: z.number().int(), dy: z.number().int(), wrap: z.boolean().optional(), render: zRender },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opShiftLayer(doc, { dx: a.dx, dy: a.dy, wrap: a.wrap, layer: a.layer, frame: a.frame }));
+      save(doc);
+      return editResponse(doc, 'shift_layer', res, a);
+    });
+
+  reg('clear_region', 'Set every pixel in a region to transparent.',
+    { ...editShape, region: zRegion },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opClearRegion(doc, { region: a.region, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'clear_region', res, a);
+    });
+
+  reg('save_selection', 'Store a named selection that region parameters can reference later.',
+    { doc_id: zDoc, name: z.string(), region: zRegion },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const { mask, bbox } = resolveRegion(doc, a.region);
+      doc.selections.set(a.name, mask);
+      save(doc);
+      return [text(`Selection '${a.name}' saved (bbox ${bbox.x},${bbox.y} ${bbox.w}x${bbox.h}).`)];
+    });
+
+  // --------------------------------------------------------------------------
+  // Layers
+  // --------------------------------------------------------------------------
+
+  reg('add_layer', 'Add a new transparent layer (becomes the active layer).',
+    { doc_id: zDoc, name: z.string(), index: z.number().int().min(0).optional().describe('Insert position, 0=bottom (default: top)') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const layer = withEdit(doc, () => edits.opAddLayer(doc, { name: a.name, index: a.index }));
+      save(doc);
+      return [text(`Added layer ${layer.id} "${layer.name}" (now active). Layers bottom to top: ${doc.layers.map((l) => l.name).join(', ')}.`)];
+    });
+
+  reg('remove_layer', 'Delete a layer and its pixels on every frame.',
+    { doc_id: zDoc, layer: z.string().describe('Layer id or name') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const layer = withEdit(doc, () => edits.opRemoveLayer(doc, { layer: a.layer }));
+      save(doc);
+      return [text(`Removed layer ${layer.id} "${layer.name}". Active layer is ${doc.activeLayerId}.`)];
+    });
+
+  reg('rename_layer', 'Rename a layer.',
+    { doc_id: zDoc, layer: z.string(), name: z.string() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const layer = resolveLayer(doc, a.layer);
+      withEdit(doc, () => { layer.name = a.name; });
+      save(doc);
+      return [text(`Layer ${layer.id} renamed to "${a.name}".`)];
+    });
+
+  reg('reorder_layer', 'Move a layer to a new position in the stack (0 = bottom).',
+    { doc_id: zDoc, layer: z.string(), to: z.number().int().min(0) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const layer = withEdit(doc, () => edits.opReorderLayer(doc, { layer: a.layer, to: a.to }));
+      save(doc);
+      return [text(`Layer "${layer.name}" moved. Bottom to top: ${doc.layers.map((l) => l.name).join(', ')}.`)];
+    });
+
+  reg('set_layer_visibility', 'Show or hide a layer.',
+    { doc_id: zDoc, layer: z.string(), visible: z.boolean() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const layer = resolveLayer(doc, a.layer);
+      withEdit(doc, () => { layer.visible = a.visible; });
+      save(doc);
+      return [text(`Layer "${layer.name}" is now ${a.visible ? 'visible' : 'hidden'}.`)];
+    });
+
+  reg('set_layer_lock', 'Lock or unlock a layer against edits.',
+    { doc_id: zDoc, layer: z.string(), locked: z.boolean() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const layer = resolveLayer(doc, a.layer);
+      withEdit(doc, () => { layer.locked = a.locked; });
+      save(doc);
+      return [text(`Layer "${layer.name}" is now ${a.locked ? 'locked' : 'unlocked'}.`)];
+    });
+
+  reg('merge_down', 'Merge a layer into the one below it. Non-transparent top pixels replace bottom pixels; partial layer opacity is discarded.',
+    { doc_id: zDoc, layer: zLayer },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const r = withEdit(doc, () => edits.opMergeDown(doc, { layer: a.layer }));
+      save(doc);
+      return [text(`Merged "${r.merged.name}" into "${r.into.name}".`)];
+    });
+
+  // --------------------------------------------------------------------------
+  // Viewing and rendering
+  // --------------------------------------------------------------------------
+
+  reg('view',
+    'Render the canvas (or a region) as a PNG. The primary perception tool: call it after every couple of edits.',
+    {
+      doc_id: zDoc,
+      region: zRect.optional(),
+      scale: z.number().int().min(1).optional().describe('Default: longer side scaled to 320-640px'),
+      grid_overlay: z.boolean().optional().describe('Pixel grid lines (default false)'),
+      coords: z.boolean().optional().describe('Coordinate rulers (default true)'),
+      layers: z.array(z.string()).optional().describe('Render only these layers (ids or names), even if hidden'),
+      frame: zFrame,
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const frameIndex = resolveFrame(doc, a.frame);
+      if (a.region) {
+        check(
+          a.region.x >= 0 && a.region.y >= 0 && a.region.x + a.region.w <= doc.width && a.region.y + a.region.h <= doc.height,
+          `Region (${a.region.x},${a.region.y} ${a.region.w}x${a.region.h}) extends outside the ${doc.width}x${doc.height} canvas.`,
+        );
+      }
+      const layerIds = a.layers?.map((/** @type {string} */ l) => resolveLayer(doc, l).id);
+      const { img, scale, warning } = renderView(doc, {
+        frameIndex, region: a.region, scale: a.scale, grid: a.grid_overlay, coords: a.coords, layerIds,
+      });
+      return [
+        text(`frame ${frameIndex} at ${scale}x${a.region ? `, region (${a.region.x},${a.region.y} ${a.region.w}x${a.region.h})` : ''}${warning ? ` — ${warning}` : ''}`),
+        png(img),
+      ];
+    });
+
+  reg('view_text',
+    `Read pixels as grid text (max ${MAX_GRID_TEXT}x${MAX_GRID_TEXT}; use view_window or a region for bigger canvases).`,
+    {
+      doc_id: zDoc,
+      region: zRect.optional(),
+      layer: z.string().optional().describe('Single layer to read (default: flattened visible layers)'),
+      frame: zFrame,
+      coords: z.boolean().optional().describe('Coordinate prefixes/ruler (default: on for width >= 24)'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const frameIndex = resolveFrame(doc, a.frame);
+      const r = a.region ?? { x: 0, y: 0, w: doc.width, h: doc.height };
+      check(
+        r.x >= 0 && r.y >= 0 && r.x + r.w <= doc.width && r.y + r.h <= doc.height,
+        `Region (${r.x},${r.y} ${r.w}x${r.h}) extends outside the ${doc.width}x${doc.height} canvas.`,
+      );
+      check(
+        r.w <= MAX_GRID_TEXT && r.h <= MAX_GRID_TEXT,
+        `Grid text for ${r.w}x${r.h} would exceed the ${MAX_GRID_TEXT}x${MAX_GRID_TEXT} cap and waste context. Use view_window or request a smaller region.`,
+      );
+      const source = a.layer
+        ? getCel(doc, frameIndex, resolveLayer(doc, a.layer).id)
+        : flattenIndices(doc, frameIndex);
+      const data = new Uint8Array(r.w * r.h);
+      for (let y = 0; y < r.h; y++) {
+        for (let x = 0; x < r.w; x++) {
+          data[y * r.w + x] = source[(r.y + y) * doc.width + (r.x + x)];
+        }
+      }
+      return [text(encodeGrid({ data, w: r.w, h: r.h, palette: doc.palette, ox: r.x, oy: r.y, coords: a.coords }))];
+    });
+
+  reg('view_diff', 'Compare the current state against a checkpoint: before, after, and changed-pixels panels.',
+    { doc_id: zDoc, since: z.string().describe('Checkpoint label') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const before = getCheckpoint(doc, a.since);
+      const beforeFlat = flattenIndices(before, Math.min(doc.activeFrame, before.frames.length - 1));
+      const afterFlat = flattenIndices(doc, doc.activeFrame);
+      let changed = 0;
+      if (before.width === doc.width && before.height === doc.height) {
+        for (let i = 0; i < afterFlat.length; i++) if (afterFlat[i] !== beforeFlat[i]) changed++;
+      } else {
+        changed = -1;
+      }
+      const desc = changed >= 0
+        ? `${changed} pixel(s) differ from checkpoint '${a.since}'.`
+        : `Canvas was resized since checkpoint '${a.since}' (${before.width}x${before.height} -> ${doc.width}x${doc.height}).`;
+      return [
+        text(`${desc} Panels: before | after | changes in red.`),
+        png(renderDiff(before, doc, doc.activeFrame)),
+      ];
+    });
+
+  reg('view_window',
+    'Zoomed view of a 16 or 32 px window plus a whole-canvas thumbnail with the window marked. The intended workflow for 64px+ canvases.',
+    { doc_id: zDoc, cx: z.number().int(), cy: z.number().int(), size: z.union([z.literal(16), z.literal(32)]), frame: zFrame },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const frameIndex = resolveFrame(doc, a.frame);
+      const { img, window } = renderWindow(doc, frameIndex, a.cx, a.cy, a.size);
+      return [
+        text(`Window (${window.x},${window.y} ${window.w}x${window.h}) at ${a.size === 16 ? 32 : 16}x zoom; thumbnail marks the window in red.`),
+        png(img),
+      ];
+    });
+
+  // --------------------------------------------------------------------------
+  // References
+  // --------------------------------------------------------------------------
+
+  reg('load_reference', 'Store a reference image (PNG, base64) under an id for quantizing or side-by-side viewing.',
+    { ref_id: z.string(), png_base64: z.string() },
+    (a) => {
+      const bytes = Buffer.from(a.png_base64, 'base64');
+      const { w, h, rgba } = decodePng(bytes);
+      store.refs.set(a.ref_id, { w, h, rgba });
+      if (dataDir) saveReference(dataDir, a.ref_id, bytes);
+      return [text(`Reference '${a.ref_id}' loaded (${w}x${h}).`)];
+    });
+
+  reg('quantize_reference',
+    "Downsample a reference to the given size and map it to the document palette ('document') or to a fresh median-cut palette appended to the document ('auto'). Optionally write the result into a layer.",
+    {
+      doc_id: zDoc,
+      ref_id: z.string(),
+      width: z.number().int().min(1).max(256),
+      height: z.number().int().min(1).max(256),
+      palette: z.enum(['document', 'auto']).optional().describe('Default: document'),
+      max_colors: z.number().int().min(2).max(32).optional().describe('auto mode: colors to extract (default 16)'),
+      dither: z.enum(['none', 'ordered']).optional().describe('Default: none'),
+      to_layer: z.string().optional().describe('Layer id or name to write the result into (size must match the canvas)'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const ref = must(store.refs.get(a.ref_id),
+        `No reference '${a.ref_id}'. References: ${[...store.refs.keys()].join(', ') || '(none)'}. Use load_reference first.`);
+      if (a.to_layer) {
+        check(a.width === doc.width && a.height === doc.height,
+          `to_layer requires the quantize size to match the ${doc.width}x${doc.height} canvas; got ${a.width}x${a.height}.`);
+      }
+      const small = boxResample(ref.rgba, ref.w, ref.h, a.width, a.height);
+      const result = withEdit(doc, () => {
+        if ((a.palette ?? 'document') === 'auto') {
+          const colors = medianCut(small, a.max_colors ?? 16);
+          check(doc.palette.length + colors.length <= 64,
+            `auto would add ${colors.length} colors but the palette has ${doc.palette.length} of 64 entries. Lower max_colors or use palette:'document'.`);
+          for (const [r, g, b] of colors) doc.palette.push({ r, g, b, a: 255 });
+        }
+        const indices = mapToPalette(small, a.width, a.height, doc.palette, { dither: a.dither });
+        if (a.to_layer) {
+          const layer = resolveLayer(doc, a.to_layer);
+          const writes = [];
+          for (let y = 0; y < a.height; y++) {
+            for (let x = 0; x < a.width; x++) {
+              writes.push({ x, y, index: indices[y * a.width + x] });
+            }
+          }
+          edits.applyWrites(doc, resolveFrame(doc, undefined), layer, writes, { ignoreSymmetry: true });
+        }
+        return indices;
+      });
+      save(doc);
+      const parts = [];
+      if (a.width <= MAX_GRID_TEXT && a.height <= MAX_GRID_TEXT) {
+        parts.push(text(encodeGrid({ data: result, w: a.width, h: a.height, palette: doc.palette })));
+      } else {
+        parts.push(text(`Quantized ${a.width}x${a.height} (too large for grid text).`));
+      }
+      const { scale } = clampScale(Math.max(1, Math.floor(320 / Math.max(a.width, a.height))), a.width, a.height);
+      parts.push(png(chrome(scaleNearest(checkerUnder(imgFromIndices(result, a.width, a.height, doc.palette)), scale))));
+      if (a.to_layer) parts.push(text(`Written to layer '${a.to_layer}'.`));
+      return parts;
+    });
+
+  reg('view_reference', 'Render a reference image, optionally beside the current canvas at matched display size.',
+    { ref_id: z.string(), beside_canvas: z.boolean().optional(), doc_id: z.string().optional().describe('Required when beside_canvas is true'), frame: zFrame },
+    (a) => {
+      const ref = must(store.refs.get(a.ref_id),
+        `No reference '${a.ref_id}'. References: ${[...store.refs.keys()].join(', ') || '(none)'}.`);
+      /** @type {Doc | undefined} */
+      let doc;
+      if (a.beside_canvas) {
+        check(a.doc_id !== undefined, 'beside_canvas needs a doc_id to render next to.');
+        doc = getDoc(store, a.doc_id);
+      }
+      return [
+        text(`Reference '${a.ref_id}' (${ref.w}x${ref.h})${doc ? ' beside the canvas' : ''}.`),
+        png(renderReference(ref, doc, doc ? resolveFrame(doc, a.frame) : 0)),
+      ];
+    });
+
+  // --------------------------------------------------------------------------
+  // Animation
+  // --------------------------------------------------------------------------
+
+  reg('add_frame', 'Append a frame (optionally duplicating an existing one). The new frame becomes active.',
+    { doc_id: zDoc, duplicate_from: z.number().int().min(0).optional(), duration_ms: z.number().int().min(20).max(65535).optional().describe('Default 100, or copied from the duplicated frame') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const r = withEdit(doc, () => edits.opAddFrame(doc, { duplicateFrom: a.duplicate_from, durationMs: a.duration_ms }));
+      save(doc);
+      return [text(`Added frame ${r.index} (${r.frame.durationMs}ms${a.duplicate_from !== undefined ? `, duplicated from frame ${a.duplicate_from}` : ''}). It is now active.`)];
+    });
+
+  reg('remove_frame', 'Delete a frame.',
+    { doc_id: zDoc, frame: z.number().int().min(0) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => edits.opRemoveFrame(doc, { frame: a.frame }));
+      save(doc);
+      return [text(`Removed frame ${a.frame}. ${doc.frames.length} frame(s) remain; active frame is ${doc.activeFrame}.`)];
+    });
+
+  reg('reorder_frame', 'Move a frame to a new position on the timeline.',
+    { doc_id: zDoc, from: z.number().int().min(0), to: z.number().int().min(0) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => edits.opReorderFrame(doc, { from: a.from, to: a.to }));
+      save(doc);
+      return [text(`Frame moved from ${a.from} to ${a.to}.`)];
+    });
+
+  reg('set_frame_duration', 'Set how long a frame displays (ms).',
+    { doc_id: zDoc, frame: z.number().int().min(0), duration_ms: z.number().int().min(20).max(65535) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => edits.opSetFrameDuration(doc, { frame: a.frame, durationMs: a.duration_ms }));
+      save(doc);
+      return [text(`Frame ${a.frame} duration set to ${a.duration_ms}ms.`)];
+    });
+
+  reg('copy_cel', "Copy one layer's pixels from one frame to another.",
+    { doc_id: zDoc, from_frame: z.number().int().min(0), to_frame: z.number().int().min(0), layer: zLayer },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opCopyCel(doc, { fromFrame: a.from_frame, toFrame: a.to_frame, layer: a.layer }));
+      save(doc);
+      return [text(`Copied cel from frame ${a.from_frame} to ${a.to_frame}; ${res.changed} pixel(s) changed.`)];
+    });
+
+  reg('view_frames', 'Render frames as a horizontal strip. With onion, each frame shows the previous frame at 40% opacity beneath it.',
+    { doc_id: zDoc, frames: z.array(z.number().int().min(0)).optional().describe('Default: all frames'), onion: z.boolean().optional() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const frames = a.frames ?? doc.frames.map((/** @type {unknown} */ _, /** @type {number} */ i) => i);
+      for (const f of frames) resolveFrame(doc, f);
+      return [
+        text(`Frames left to right: ${frames.join(', ')}${a.onion ? ' (onion skin under each)' : ''}.`),
+        png(renderStrip(doc, frames, a.onion ?? false)),
+      ];
+    });
+
+  reg('preview_gif', 'Render the animation as a GIF (on checkerboard background).',
+    { doc_id: zDoc, scale: z.number().int().min(1).optional().describe('Default 4'), loop: z.boolean().optional().describe('Default true') },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const { scale } = clampScale(a.scale ?? 4, doc.width, doc.height);
+      const frames = doc.frames.map((/** @type {unknown} */ _, /** @type {number} */ i) =>
+        scaleNearest(checkerUnder(compositeDoc(doc, i)), scale));
+      const bytes = encodeGif(frames, doc.frames.map((f) => f.durationMs), { loop: a.loop ?? true });
+      return [
+        text(`Animation preview: ${doc.frames.length} frame(s) at ${scale}x.`),
+        { type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: 'image/gif' },
+      ];
+    });
+
+  // --------------------------------------------------------------------------
+  // Lint
+  // --------------------------------------------------------------------------
+
+  reg('lint',
+    `Run pixel-art quality checks and return findings with a render circling them. Rules: ${ALL_RULES.join(', ')}. Findings are advisory; nothing is auto-fixed.`,
+    {
+      doc_id: zDoc,
+      region: zRegion.optional(),
+      rules: z.array(z.string()).optional().describe('Subset of rules to run (default: all)'),
+      frame: zFrame,
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const frameIndex = resolveFrame(doc, a.frame);
+      const mask = a.region ? resolveRegion(doc, a.region).mask : undefined;
+      const findings = runLint(doc, { frameIndex, mask, rules: a.rules });
+      if (findings.length === 0) return [text('lint: no findings.')];
+      const warn = findings.filter((f) => f.severity === 'warning').length;
+      const lines = [
+        `lint: ${findings.length} finding(s) (${warn} warning, ${findings.length - warn} info).`,
+        ...findings.map((f) => `[${f.severity}] ${f.rule}: ${f.message} Fix: ${f.fix}`),
+      ];
+      return [text(lines.join('\n')), png(renderLint(doc, frameIndex, findings))];
+    });
+
+  return { server, store };
+}

@@ -1,0 +1,37 @@
+{
+  "name": "pixel-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that lets an LLM create and edit pixel art reliably",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "pixel-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test"
+  },
+  "license": "ISC",
+  "engines": {
+    "node": ">=20"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "^11.5.1",
+      "onFail": "download"
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "gifenc": "^1.0.3",
+    "pngjs": "^7.0.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.2",
+    "@types/pngjs": "^6.0.5",
+    "typescript": "^6.0.3"
+  }
+}

@@ -1,0 +1,262 @@
+# Pixel Art Tool Server: Software Specification
+
+Version 0.1 draft
+
+## 1. Purpose
+
+A tool server that lets an LLM create and edit pixel art reliably. The design compensates for two model weaknesses: no persistent visual perception of the work in progress, and poor spatial precision when output is linearized text. Every design decision should be tested against the question "does this shorten the loop between making a change and seeing whether it worked?"
+
+Target output sizes: 8x8 to 128x128. The server is expected to be exposed as an MCP server or equivalent function-calling interface.
+
+## 2. Scope
+
+In scope: static sprites, tilesets, small animations (up to 64 frames), indexed-color workflows, reference-image quantization, automated quality linting.
+
+Out of scope: freeform digital painting, resolutions above 256x256, vector output, audio, game engine integration. Export formats beyond PNG, GIF, and Aseprite JSON are deferred.
+
+## 3. Definitions
+
+| Term | Meaning |
+|---|---|
+| Document | Top-level container. Holds canvas dimensions, palette, layers, frames, and metadata. |
+| Canvas | The pixel grid. Fixed width and height per document. |
+| Palette | Ordered list of up to 64 RGBA colors. Index 0 is always transparent. |
+| Layer | A named, ordered, independently editable pixel grid the size of the canvas. |
+| Frame | A point on the animation timeline. Each frame holds per-layer pixel data. |
+| Cel | The pixel data of one layer at one frame. |
+| Grid text | The character-based text serialization of pixel data (section 6). |
+
+## 4. Architecture overview
+
+Single stateful server process. State is a set of open documents keyed by document ID. All edits are synchronous and atomic: a tool call either fully applies or fully fails. The server maintains an undo stack per document (minimum depth 50).
+
+Rendering is done server-side. The model never receives raw pixel buffers; it receives either grid text or rendered PNG images at viewing scale.
+
+## 5. Data model
+
+### 5.1 Document
+
+```
+Document {
+  id: string
+  width: int        // 1..256
+  height: int       // 1..256
+  palette: Color[]  // length 2..64, palette[0] = transparent
+  layers: Layer[]   // ordered bottom to top, length 1..16
+  frames: Frame[]   // length 1..64
+  symmetry: "none" | "vertical" | "horizontal" | "both"
+  undo_stack, redo_stack
+}
+```
+
+### 5.2 Color
+
+RGBA, 8 bits per channel. Palette entries have an optional `name` ("skin_shadow") and an optional `ramp` tag grouping related shades ("skin": [4,5,6]).
+
+### 5.3 Layer
+
+```
+Layer {
+  id: string
+  name: string
+  visible: bool
+  locked: bool
+  opacity: 0..255   // applied at composite time
+}
+```
+
+Pixel data is stored per cel as a width x height array of palette indices.
+
+### 5.4 Constraints
+
+- All pixel values are palette indices. There is no direct-color mode. This is deliberate: it keeps the text serialization compact and makes palette-wide operations trivial.
+- Deleting a palette entry requires a remap target for existing pixels using that index.
+- Canvas resize requires an anchor (one of nine positions) and fills new area with index 0.
+
+## 6. Grid text format
+
+The canonical text serialization the model reads and writes.
+
+- One character per pixel. One line per row. Top row first.
+- Characters map to palette indices: `.` = 0 (transparent), then `0-9`, `a-z`, `A-Z` for indices 1 through 61, and `#`, `@` for 62, 63.
+- Every grid text response is preceded by a header line: `grid 16x16 palette=8` and followed by a legend mapping characters to palette names and hex values.
+- An optional `coords` mode prefixes each row with its y index and adds an x-axis ruler line every response. Default on for grids 24px and wider.
+
+Example (8x8, 4-color smiley):
+
+```
+grid 8x8 palette=4
+.111111.
+11111111
+11211211
+11111111
+12111121
+11222211
+11111111
+.111111.
+legend: 1=yellow #f8e030  2=black #202020
+```
+
+Rationale: a 32x32 grid is 1k characters in this form versus roughly 7k as hex triplets, and the model can pattern-match shapes in it directly.
+
+## 7. Tool API
+
+All tools take `doc_id` unless noted. All editing tools return: the operation result, the bounding box of changed pixels, and a `render` of the changed region (section 8) unless the caller passes `render: false`. Coordinates are zero-based, x right, y down.
+
+### 7.1 Document lifecycle
+
+| Tool | Parameters | Behavior |
+|---|---|---|
+| `create_document` | width, height, palette (list of hex or preset name) | Returns doc_id. Presets: `gameboy`, `nes`, `pico8`, `sweetie16`, `grayscale4`. |
+| `open_document` | png_or_aseprite_bytes, max_colors | Imports and quantizes if needed. |
+| `export` | format: png \| gif \| aseprite_json, scale | Returns file. PNG/GIF use nearest-neighbor scaling. |
+| `resize_canvas` | width, height, anchor | |
+| `undo` / `redo` | steps | |
+| `describe` | none | Full document state summary: size, palette with usage counts, layers, frames, symmetry mode. |
+
+### 7.2 Palette
+
+| Tool | Parameters | Behavior |
+|---|---|---|
+| `set_palette_color` | index, hex, name | |
+| `add_palette_color` | hex, name | Fails at 64 entries. |
+| `remove_palette_color` | index, remap_to | Remaps existing pixels. |
+| `swap_palette_indices` | a, b | Swaps colors and all pixel references. |
+| `generate_ramp` | base_hex, steps, hue_shift, name | Appends a shading ramp. Hue-shifts shadows toward cool and highlights toward warm by default. |
+| `replace_color` | from_index, to_index, region? | Pixel-level replace, palette untouched. |
+
+### 7.3 Drawing primitives
+
+All accept `layer_id` (default: active layer) and respect document symmetry mode and layer locks.
+
+| Tool | Parameters |
+|---|---|
+| `set_pixels` | pixels: list of {x, y, index} |
+| `line` | x1, y1, x2, y2, index. Pixel-perfect Bresenham with optional `no_doubles` to remove L-shaped double pixels. |
+| `rect` | x, y, w, h, index, filled: bool |
+| `ellipse` | cx, cy, rx, ry, index, filled: bool |
+| `flood_fill` | x, y, index, contiguous: bool |
+| `outline` | region or layer, index, mode: outside \| inside. Draws a 1px border around all non-transparent pixels. |
+| `paste_grid` | x, y, grid_text. Bulk write of a region using the section 6 format. `.` may mean transparent or skip, controlled by `skip_transparent`. |
+
+`paste_grid` is the workhorse for initial block-in: the model drafts a region as text and writes it in one call.
+
+### 7.4 Region operations
+
+Regions are specified as a rect, a lasso (pixel list), or `selection` referencing a server-stored named selection.
+
+| Tool | Parameters |
+|---|---|
+| `copy_region` / `cut_region` | region, name. Stores a named stamp. |
+| `paste_stamp` | name, x, y, flip_h, flip_v, rotate: 0\|90\|180\|270 |
+| `move_region` | region, dx, dy |
+| `mirror_region` | region, axis |
+| `shift_layer` | dx, dy, wrap: bool |
+| `clear_region` | region |
+
+### 7.5 Layers
+
+`add_layer`, `remove_layer`, `rename_layer`, `reorder_layer`, `set_layer_visibility`, `set_layer_lock`, `merge_down`, `set_active_layer`. Conventional semantics.
+
+### 7.6 Viewing and rendering
+
+| Tool | Parameters | Behavior |
+|---|---|---|
+| `view` | region?, scale?, grid_overlay: bool, coords: bool, layers: all \| list, frame? | Returns a rendered PNG (section 8). The primary perception tool. |
+| `view_text` | region?, layer?, frame? | Returns grid text. |
+| `view_diff` | since: undo-stack marker | Side-by-side before/after render plus a render highlighting only changed pixels. |
+| `view_window` | cx, cy, size: 16\|32 | Zoomed view of a window, with the full canvas rendered small alongside for context. The intended workflow for 64px+ canvases. |
+| `checkpoint` | label | Marks the undo stack for later `view_diff` calls. |
+
+### 7.7 Reference handling
+
+| Tool | Parameters | Behavior |
+|---|---|---|
+| `load_reference` | image_bytes, ref_id | Stores a reference image. |
+| `quantize_reference` | ref_id, width, height, palette: document \| auto, dither: none \| ordered | Downsamples and palette-maps the reference. Returns grid text and render. Can write directly to a layer with `to_layer`. |
+| `view_reference` | ref_id, beside_canvas: bool | Renders the reference next to the current canvas at matched display size. |
+
+### 7.8 Animation
+
+| Tool | Parameters | Behavior |
+|---|---|---|
+| `add_frame` | duplicate_from?, duration_ms | |
+| `remove_frame`, `reorder_frame`, `set_frame_duration` | | |
+| `view_frames` | frames?, onion: bool | Horizontal strip render. With `onion`, each frame shows the previous frame at 40 percent opacity beneath it. |
+| `preview_gif` | scale, loop | Returns an animated GIF. |
+| `copy_cel` | from_frame, to_frame, layer | |
+
+### 7.9 Linting
+
+`lint(region?, rules?)` runs all checks by default and returns a list of findings, each with rule ID, severity, coordinates, and a one-line fix suggestion. A render with findings circled is included.
+
+Rules:
+
+| ID | Check |
+|---|---|
+| `orphans` | Single pixels with no same-color neighbor. |
+| `doubles` | L-shaped double pixels on diagonal lines (jaggies). |
+| `banding` | Parallel bands of shading hugging an outline. |
+| `pillow_shading` | Concentric shading rings centered in a shape. |
+| `unused_colors` | Palette entries used zero or one time. |
+| `near_duplicates` | Palette pairs closer than a perceptual delta-E threshold. |
+| `broken_outline` | Gaps in an otherwise closed outline. |
+| `symmetry_drift` | Asymmetric pixels while a symmetry mode is set, listing mismatches. |
+| `stray_alpha` | Pixels outside the main silhouette (dust). |
+
+Lint findings are advisory. The server never auto-fixes.
+
+## 8. Rendering requirements
+
+- Nearest-neighbor scaling only. No smoothing under any circumstances.
+- Default display size: the canvas scaled so its longer side is between 320 and 640 px. `view_window` renders windows at 16x or 32x zoom.
+- Grid overlay: 1px lines at 25 percent opacity, heavier line every 8 pixels.
+- Coordinate ruler: axis labels every 8 pixels along top and left edges, outside the canvas area.
+- Transparent pixels render on a light checkerboard.
+- Background color of the surrounding chrome must be neutral gray, not white, so light palettes stay readable.
+- Every editing tool's response render shows the changed bounding box expanded by 4 px of context, plus a small whole-canvas thumbnail.
+
+## 9. Symmetry mode
+
+When document symmetry is set, every drawing and region tool mirrors writes across the axis automatically. The axis sits at width/2 (between columns for even widths, on the center column for odd widths). Tools accept `ignore_symmetry: true` per call for deliberate asymmetric details. The `symmetry_drift` lint rule reports violations introduced via `ignore_symmetry` or before the mode was enabled.
+
+## 10. Error handling
+
+- Out-of-bounds coordinates: reject the whole call, name the first offending coordinate. Editing tools accept `clip: true` to silently discard out-of-bounds pixels instead.
+- Invalid palette index: reject, include current palette size.
+- Grid text shape mismatch in `paste_grid`: reject, report expected versus received dimensions and the first bad row.
+- Locked layer write: reject with layer name.
+- All rejections leave the document unchanged.
+
+Error messages must be one or two sentences and actionable. The model will read them verbatim.
+
+## 11. Limits and performance
+
+- Max canvas 256x256, max 16 layers, max 64 frames, max 64 palette entries.
+- Any single tool call must complete in under 500 ms at max canvas size.
+- Render responses capped at 1024x1024 output pixels; larger requests are clamped with a warning.
+- Grid text responses for regions over 64x64 are rejected with guidance to use `view_window`; full-canvas text at that size wastes context and exceeds the model's reliable reading span.
+
+## 12. Recommended workflow (informative)
+
+This section is guidance for the system prompt of the consuming agent, not server behavior.
+
+1. Create document with a small palette (8 to 16 colors) or quantize a reference into a layer.
+2. Block in the silhouette with `paste_grid`, `rect`, and `flood_fill` on a base layer. Enable symmetry if the subject allows.
+3. `view` after every two or three edits. Never claim a result without viewing it.
+4. Refine with `view_window` patches on canvases above 48px. Work one window at a time.
+5. Run `lint` before declaring any milestone done. Fix or consciously waive each finding.
+6. Use `checkpoint` plus `view_diff` when attempting risky changes.
+7. Export with `scale` 8 or higher for human review.
+
+## 13. Non-goals
+
+- No brush dynamics, anti-aliased tools, or blend modes beyond normal.
+- No automatic "make it better" operations. The server provides perception and precision; judgment stays with the model.
+- No multi-user or concurrent editing.
+
+## 14. Open questions
+
+- Tile mode: wrap-around rendering and edge-matching lint checks for seamless tiles. Likely v0.2.
+- Selective outline color per neighbor (selout shading) as a primitive versus leaving it manual.
+- Whether `quantize_reference` should support posterize-then-cleanup pipelines or stay single-step.
