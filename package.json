@@ -16,13 +16,7 @@
   "engines": {
     "node": ">=20"
   },
-  "devEngines": {
-    "packageManager": {
-      "name": "pnpm",
-      "version": "^11.5.1",
-      "onFail": "download"
-    }
-  },
+  "packageManager": "pnpm@11.5.1",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "gifenc": "^1.0.3",
