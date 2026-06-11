@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import nodePath from 'node:path';
+import os from 'node:os';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { MAX_GRID_TEXT, MAX_EXPORT, MAX_RENDER } from './constants.js';
@@ -149,6 +152,9 @@ export function buildServer(opts = {}) {
     if (doc.stamps.size) lines.push(`stamps: ${[...doc.stamps.keys()].join(', ')}`);
     if (doc.selections.size) lines.push(`selections: ${[...doc.selections.keys()].join(', ')}`);
     if (doc.checkpoints.size) lines.push(`checkpoints: ${[...doc.checkpoints.keys()].join(', ')}`);
+    if (doc.waivers.length) {
+      lines.push(`lint waivers: ${doc.waivers.map((wv) => `#${wv.id} ${wv.rule}${wv.mask ? ' (region)' : ''}${wv.note ? ` — ${wv.note}` : ''}`).join('; ')}`);
+    }
     lines.push(`undo depth: ${doc.undoStack.length}, redo: ${doc.redoStack.length}`);
     return lines.join('\n');
   };
@@ -211,35 +217,52 @@ export function buildServer(opts = {}) {
     });
 
   reg('export',
-    'Export the document. png: one frame, true transparency. gif: all frames animated. aseprite_json: JSON with embedded spritesheet.',
+    'Export the document to a real file and return its absolute path. png: one frame with true transparency. gif: all frames animated. aseprite_json: JSON with embedded spritesheet. This is delivery for humans — the response contains no rendered image; use view/view_frames for perception.',
     {
       doc_id: zDoc,
       format: z.enum(['png', 'gif', 'aseprite_json']),
       scale: z.number().int().min(1).optional().describe('Nearest-neighbor scale factor (default 4; png/gif only)'),
       frame: zFrame,
       loop: z.boolean().optional().describe('gif only: loop forever (default true)'),
+      path: z.string().optional().describe('File path to write (default: <data dir>/exports/<doc_id>.<ext>)'),
+      return_base64: z.boolean().optional().describe('Also return the file bytes as base64 text (default false)'),
     },
     (a) => {
       const doc = getDoc(store, a.doc_id);
       const requested = a.scale ?? 4;
       const maxSide = Math.max(doc.width, doc.height);
       const scale = Math.min(requested, Math.max(1, Math.floor(MAX_EXPORT / maxSide)));
-      const note = scale < requested ? ` (scale clamped to ${scale} to stay under ${MAX_EXPORT}px)` : '';
+      const note = scale < requested ? ` Scale clamped to ${scale} to stay under ${MAX_EXPORT}px.` : '';
+      /** @type {Buffer} */
+      let bytes;
+      /** @type {string} */
+      let ext;
+      /** @type {string} */
+      let desc;
       if (a.format === 'png') {
         const frame = resolveFrame(doc, a.frame);
         const img = scaleNearest(compositeDoc(doc, frame), scale);
-        return [text(`PNG export of frame ${frame} at ${scale}x (${img.w}x${img.h}).${note}`), png(img)];
+        bytes = toPngBuffer(img);
+        ext = 'png';
+        desc = `frame ${frame} at ${scale}x (${img.w}x${img.h})`;
+      } else if (a.format === 'gif') {
+        const frames = doc.frames.map((/** @type {unknown} */ _, /** @type {number} */ i) =>
+          scaleNearest(compositeDoc(doc, i), scale));
+        bytes = Buffer.from(encodeGif(frames, doc.frames.map((f) => f.durationMs), { loop: a.loop ?? true, transparent: true }));
+        ext = 'gif';
+        desc = `${doc.frames.length} frame(s) at ${scale}x`;
+      } else {
+        bytes = Buffer.from(buildAsepriteJson(doc), 'utf8');
+        ext = 'json';
+        desc = `${doc.frames.length} frame(s), spritesheet embedded as data URI`;
       }
-      if (a.format === 'gif') {
-        const frames = doc.frames.map((_, i) => scaleNearest(compositeDoc(doc, i), scale));
-        const delays = doc.frames.map((f) => f.durationMs);
-        const bytes = encodeGif(frames, delays, { loop: a.loop ?? true, transparent: true });
-        return [
-          text(`GIF export: ${doc.frames.length} frame(s) at ${scale}x.${note}`),
-          { type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: 'image/gif' },
-        ];
-      }
-      return [text(buildAsepriteJson(doc))];
+      const exportsDir = dataDir ? nodePath.join(dataDir, 'exports') : nodePath.join(os.tmpdir(), 'pixel-mcp-exports');
+      const dest = nodePath.resolve(a.path ?? nodePath.join(exportsDir, `${doc.id}.${ext}`));
+      fs.mkdirSync(nodePath.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, bytes);
+      const parts = [text(`Exported ${a.format} (${desc}) to ${dest} (${bytes.length} bytes).${note}`)];
+      if (a.return_base64) parts.push(text(bytes.toString('base64')));
+      return parts;
     });
 
   reg('resize_canvas',
@@ -512,9 +535,10 @@ export function buildServer(opts = {}) {
       return editResponse(doc, 'cut_region', res, a, `Stamp '${a.name}' stored (${res.stampW}x${res.stampH}).`);
     });
 
-  reg('paste_stamp', 'Paste a named stamp with optional flips and rotation. Transparent stamp pixels are skipped by default.',
+  reg('paste_stamp', 'Paste a named stamp with optional flips and rotation. Transparent stamp pixels are skipped by default. Unlike other tools, paste_stamp ignores document symmetry by default: stamps are placed content, and mirroring would silently flip deliberate asymmetry.',
     {
       ...editShape,
+      ignore_symmetry: z.boolean().optional().describe('Default TRUE for this tool. Pass false to mirror the paste across the symmetry axis (warns if the stamp content is asymmetric).'),
       name: z.string(),
       x: z.number().int(), y: z.number().int(),
       flip_h: z.boolean().optional(), flip_v: z.boolean().optional(),
@@ -523,12 +547,26 @@ export function buildServer(opts = {}) {
     },
     (a) => {
       const doc = getDoc(store, a.doc_id);
+      const ignoreSym = a.ignore_symmetry ?? true;
       const res = withEdit(doc, () => edits.opPasteStamp(doc, {
         name: a.name, x: a.x, y: a.y, flipH: a.flip_h, flipV: a.flip_v,
-        rotate: a.rotate, skipTransparent: a.skip_transparent, ...editOpts(a),
+        rotate: a.rotate, skipTransparent: a.skip_transparent,
+        ...editOpts(a), ignoreSymmetry: ignoreSym,
       }));
       save(doc);
-      return editResponse(doc, 'paste_stamp', res, a);
+      let extra = '';
+      if (!ignoreSym && doc.symmetry !== 'none') {
+        const stamp = doc.stamps.get(a.name);
+        const t = stamp ? edits.transformStamp(stamp, a.flip_h ?? false, a.flip_v ?? false, a.rotate ?? 0) : null;
+        /** @type {Array<'vertical' | 'horizontal'>} */
+        const axes = [];
+        if (doc.symmetry !== 'horizontal') axes.push('vertical');
+        if (doc.symmetry !== 'vertical') axes.push('horizontal');
+        if (t && axes.some((ax) => !edits.stampSymmetric(t, ax))) {
+          extra = 'WARNING: symmetry mirrored an asymmetric stamp, so the mirror side received flipped content. If the asymmetry was deliberate (e.g. a light-source highlight), undo and paste with ignore_symmetry true (the default).';
+        }
+      }
+      return editResponse(doc, 'paste_stamp', res, a, extra);
     });
 
   reg('move_region', 'Move a region by (dx,dy), clearing its old location.',
@@ -883,7 +921,7 @@ export function buildServer(opts = {}) {
       return [text(`Copied cel from frame ${a.from_frame} to ${a.to_frame}; ${res.changed} pixel(s) changed.`)];
     });
 
-  reg('view_frames', 'Render frames as a horizontal strip. With onion, each frame shows the previous frame at 40% opacity beneath it.',
+  reg('view_frames', 'Render frames as a horizontal strip. With onion, each frame shows the previous frame at 40% opacity beneath it. This (plus per-frame view) is the perception tool for animation — use it to verify motion, not preview_gif.',
     { doc_id: zDoc, frames: z.array(z.number().int().min(0)).optional().describe('Default: all frames'), onion: z.boolean().optional() },
     (a) => {
       const doc = getDoc(store, a.doc_id);
@@ -895,7 +933,7 @@ export function buildServer(opts = {}) {
       ];
     });
 
-  reg('preview_gif', 'Render the animation as a GIF (on checkerboard background).',
+  reg('preview_gif', 'Render the animation as a GIF (on checkerboard background). Human-facing output only: most clients show a GIF as a single still in model context, so it verifies nothing — use view_frames to check motion.',
     { doc_id: zDoc, scale: z.number().int().min(1).optional().describe('Default 4'), loop: z.boolean().optional().describe('Default true') },
     (a) => {
       const doc = getDoc(store, a.doc_id);
@@ -925,14 +963,50 @@ export function buildServer(opts = {}) {
       const doc = getDoc(store, a.doc_id);
       const frameIndex = resolveFrame(doc, a.frame);
       const mask = a.region ? resolveRegion(doc, a.region).mask : undefined;
-      const findings = runLint(doc, { frameIndex, mask, rules: a.rules });
-      if (findings.length === 0) return [text('lint: no findings.')];
+      const { findings, waived } = runLint(doc, { frameIndex, mask, rules: a.rules });
+      const waivedNote = waived ? ` ${waived} finding(s) suppressed by waivers.` : '';
+      if (findings.length === 0) return [text(`lint: no findings.${waivedNote}`)];
       const warn = findings.filter((f) => f.severity === 'warning').length;
       const lines = [
-        `lint: ${findings.length} finding(s) (${warn} warning, ${findings.length - warn} info).`,
+        `lint: ${findings.length} finding(s) (${warn} warning, ${findings.length - warn} info).${waivedNote}`,
         ...findings.map((f) => `[${f.severity}] ${f.rule}: ${f.message} Fix: ${f.fix}`),
       ];
       return [text(lines.join('\n')), png(renderLint(doc, frameIndex, findings))];
+    });
+
+  reg('lint_waive',
+    'Persistently waive lint findings so they stay waived on every future pass (reported only as a count). Scope to a region to waive only there; omit the region to waive the whole rule.',
+    {
+      doc_id: zDoc,
+      rule: z.string().describe(`Rule to waive, one of: ${ALL_RULES.join(', ')}`),
+      region: zRegion.optional(),
+      note: z.string().optional().describe('Why this is waived (shown in describe)'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      check(ALL_RULES.includes(a.rule), `Unknown lint rule '${a.rule}'. Rules: ${ALL_RULES.join(', ')}.`);
+      const mask = a.region ? resolveRegion(doc, a.region).mask : undefined;
+      const id = doc.nextWaiverId++;
+      doc.waivers.push({ id, rule: a.rule, ...(mask ? { mask } : {}), ...(a.note ? { note: a.note } : {}) });
+      save(doc);
+      return [text(`Waiver #${id} added: ${a.rule}${a.region ? ' (region-scoped)' : ' (rule-wide)'}${a.note ? ` — ${a.note}` : ''}. Remove with lint_unwaive.`)];
+    });
+
+  reg('lint_unwaive', 'Remove a lint waiver by id, or all waivers for the document when no id is given.',
+    { doc_id: zDoc, waiver_id: z.number().int().optional() },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      if (a.waiver_id === undefined) {
+        const n = doc.waivers.length;
+        doc.waivers = [];
+        save(doc);
+        return [text(`Removed all ${n} waiver(s).`)];
+      }
+      const idx = doc.waivers.findIndex((wv) => wv.id === a.waiver_id);
+      check(idx !== -1, `No waiver #${a.waiver_id}. Active: ${doc.waivers.map((wv) => `#${wv.id} ${wv.rule}`).join(', ') || '(none)'}.`);
+      doc.waivers.splice(idx, 1);
+      save(doc);
+      return [text(`Removed waiver #${a.waiver_id}.`)];
     });
 
   return { server, store };

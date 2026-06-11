@@ -8,3 +8,4 @@ coverage
 /tmp
 /scratch.*
 scripts/smoke-out/
+*.tgz

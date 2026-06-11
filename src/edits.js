@@ -788,6 +788,28 @@ export function opResizeCanvas(doc, p) {
   }
   doc.width = p.width;
   doc.height = p.height;
-  // Selections are canvas-sized masks and no longer line up; drop them.
+  // Selections and region-scoped waivers are canvas-sized masks and no
+  // longer line up; drop them (rule-wide waivers survive).
   doc.selections.clear();
+  doc.waivers = doc.waivers.filter((w) => !w.mask);
+}
+
+/**
+ * Whether stamp content is symmetric about an axis (data and mask both).
+ * @param {import('./types.js').Stamp} stamp
+ * @param {'vertical' | 'horizontal'} axis
+ * @returns {boolean}
+ */
+export function stampSymmetric(stamp, axis) {
+  const { w, h, data, mask } = stamp;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const mx = axis === 'vertical' ? w - 1 - x : x;
+      const my = axis === 'horizontal' ? h - 1 - y : y;
+      if (data[y * w + x] !== data[my * w + mx] || mask[y * w + x] !== mask[my * w + mx]) {
+        return false;
+      }
+    }
+  }
+  return true;
 }

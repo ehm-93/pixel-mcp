@@ -1,6 +1,6 @@
 # Pixel Art Tool Server: Software Specification
 
-Version 0.1 draft
+Version 0.2 draft (revised after first live agent test: export delivery, lint waivers and rule precision, stamp/symmetry interaction, perception-vs-output split for animation tools)
 
 ## 1. Purpose
 
@@ -109,7 +109,7 @@ All tools take `doc_id` unless noted. All editing tools return: the operation re
 |---|---|---|
 | `create_document` | width, height, palette (list of hex or preset name) | Returns doc_id. Presets: `gameboy`, `nes`, `pico8`, `sweetie16`, `grayscale4`. |
 | `open_document` | png_or_aseprite_bytes, max_colors | Imports and quantizes if needed. |
-| `export` | format: png \| gif \| aseprite_json, scale | Returns file. PNG/GIF use nearest-neighbor scaling. |
+| `export` | format: png \| gif \| aseprite_json, scale, path?, return_base64? | Writes a real file and returns its absolute path. Destination is `path` when given, else an exports directory under the server data dir. `return_base64` additionally returns the raw bytes for callers that cannot reach the server filesystem. Exports are delivery, not perception: the response contains no rendered image, because an image in the model's context cannot be handed to a human. PNG/GIF use nearest-neighbor scaling. |
 | `resize_canvas` | width, height, anchor | |
 | `undo` / `redo` | steps | |
 | `describe` | none | Full document state summary: size, palette with usage counts, layers, frames, symmetry mode. |
@@ -186,22 +186,30 @@ Regions are specified as a rect, a lasso (pixel list), or `selection` referencin
 | `preview_gif` | scale, loop | Returns an animated GIF. |
 | `copy_cel` | from_frame, to_frame, layer | |
 
+The animation tools split into model-facing and human-facing, and consuming
+agents should treat them that way: `view_frames` (and per-frame `view`) is the
+model's perception channel — most clients render an animated GIF as a single
+still in model context, so `preview_gif` verifies nothing. `preview_gif` and
+`export` are output for humans.
+
 ### 7.9 Linting
 
 `lint(region?, rules?)` runs all checks by default and returns a list of findings, each with rule ID, severity, coordinates, and a one-line fix suggestion. A render with findings circled is included.
+
+Findings the model has judged and waived must stay waived: `lint_waive(rule, region?, note?)` records a persistent waiver (rule-wide, or scoped to a region) and `lint_unwaive(waiver_id?)` removes one or all. Waived findings are suppressed from subsequent lint runs and reported only as a count. Without this, every pass re-litigates the same accepted findings.
 
 Rules:
 
 | ID | Check |
 |---|---|
 | `orphans` | Single pixels with no same-color neighbor. |
-| `doubles` | L-shaped double pixels on diagonal lines (jaggies). |
+| `doubles` | Inconsistent step rhythm along single-width diagonal staircases: a run whose length breaks the rhythm its neighbors agree on. A uniform 2-over-1 staircase is not a jaggy — every ellipse at sprite scale is built from one — so flagging every 2-over-1 transition is wrong by construction. |
 | `banding` | Parallel bands of shading hugging an outline. |
 | `pillow_shading` | Concentric shading rings centered in a shape. |
 | `unused_colors` | Palette entries used zero or one time. |
 | `near_duplicates` | Palette pairs closer than a perceptual delta-E threshold. |
 | `broken_outline` | Gaps in an otherwise closed outline. |
-| `symmetry_drift` | Asymmetric pixels while a symmetry mode is set, listing mismatches. |
+| `symmetry_drift` | Asymmetric regions while a symmetry mode is set: one finding per contiguous asymmetric region with its pixel count and bounding box, not one per pixel. |
 | `stray_alpha` | Pixels outside the main silhouette (dust). |
 
 Lint findings are advisory. The server never auto-fixes.
@@ -219,6 +227,8 @@ Lint findings are advisory. The server never auto-fixes.
 ## 9. Symmetry mode
 
 When document symmetry is set, every drawing and region tool mirrors writes across the axis automatically. The axis sits at width/2 (between columns for even widths, on the center column for odd widths). Tools accept `ignore_symmetry: true` per call for deliberate asymmetric details. The `symmetry_drift` lint rule reports violations introduced via `ignore_symmetry` or before the mode was enabled.
+
+`paste_stamp` is the exception: it defaults to ignoring symmetry. Stamps are placed content, not strokes, and mirroring one silently flips deliberate asymmetry — a light-source highlight pasted under symmetry would be corrupted with no error anywhere. Passing `ignore_symmetry: false` opts back into mirroring, and the response warns when the stamp content is asymmetric about the active axis.
 
 ## 10. Error handling
 
@@ -243,9 +253,9 @@ This section is guidance for the system prompt of the consuming agent, not serve
 
 1. Create document with a small palette (8 to 16 colors) or quantize a reference into a layer.
 2. Block in the silhouette with `paste_grid`, `rect`, and `flood_fill` on a base layer. Enable symmetry if the subject allows.
-3. `view` after every two or three edits. Never claim a result without viewing it.
+3. `view` after every two or three edits. Never claim a result without viewing it. For a planned sequence of edits, pass `render: false` on each edit and batch-verify with explicit `view` calls at milestones — the per-edit render is right for single corrections but wasteful mid-sequence.
 4. Refine with `view_window` patches on canvases above 48px. Work one window at a time.
-5. Run `lint` before declaring any milestone done. Fix or consciously waive each finding.
+5. Run `lint` before declaring any milestone done. Fix each finding or waive it with `lint_waive` so it stays waived on the next pass.
 6. Use `checkpoint` plus `view_diff` when attempting risky changes.
 7. Export with `scale` 8 or higher for human review.
 

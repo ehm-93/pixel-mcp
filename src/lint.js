@@ -21,7 +21,7 @@ const PER_RULE_CAP = 50;
  * @param {number} [opts.frameIndex]
  * @param {Uint8Array} [opts.mask] restrict positional findings to this region
  * @param {string[]} [opts.rules]
- * @returns {Finding[]}
+ * @returns {{findings: Finding[], waived: number}}
  */
 export function runLint(doc, opts = {}) {
   const rules = opts.rules ?? ALL_RULES;
@@ -37,9 +37,7 @@ export function runLint(doc, opts = {}) {
   const at = (x, y) => (x < 0 || y < 0 || x >= w || y >= h ? -1 : flat[y * w + x]);
 
   /** @type {Finding[]} */
-  const findings = [];
-  /** @type {Record<string, number>} */
-  const counts = {};
+  const all = [];
   /**
    * @param {string} rule
    * @param {Finding['severity']} severity
@@ -50,8 +48,7 @@ export function runLint(doc, opts = {}) {
    */
   const add = (rule, severity, x, y, message, fix) => {
     if (x !== null && y !== null && opts.mask && !opts.mask[y * w + x]) return;
-    counts[rule] = (counts[rule] ?? 0) + 1;
-    if (counts[rule] <= PER_RULE_CAP) findings.push({ rule, severity, x, y, message, fix });
+    all.push({ rule, severity, x, y, message, fix });
   };
   /** @param {number} i */
   const colorName = (i) => doc.palette[i]?.name ?? `index ${i}`;
@@ -77,20 +74,17 @@ export function runLint(doc, opts = {}) {
   }
 
   if (rules.includes('doubles')) {
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const c = at(x, y);
-        if (c <= 0) continue;
-        const horiz = at(x + 1, y) === c && at(x - 1, y) !== c && at(x + 2, y) !== c
-          && ((at(x - 1, y - 1) === c && at(x + 2, y + 1) === c) || (at(x - 1, y + 1) === c && at(x + 2, y - 1) === c));
-        const vert = at(x, y + 1) === c && at(x, y - 1) !== c && at(x, y + 2) !== c
-          && ((at(x - 1, y - 1) === c && at(x + 1, y + 2) === c) || (at(x + 1, y - 1) === c && at(x - 1, y + 2) === c));
-        if (horiz || vert) {
-          add('doubles', 'warning', x, y,
-            `L-shaped double pixel at (${x},${y}) breaks the diagonal of ${colorName(c)}.`,
-            'Remove one pixel of the pair (line with no_doubles avoids these).');
-        }
-      }
+    // A jaggy is a run that breaks the step rhythm of its staircase, not any
+    // 2-over-1 transition (every small ellipse is built from those).
+    for (const f of staircaseRhythmBreaks(flat, w, h, false)) {
+      add('doubles', 'warning', f.x, f.y,
+        `${f.len}px step at (${f.x},${f.y}) breaks the ${f.expected}px rhythm of the ${colorName(f.color)} diagonal.`,
+        `Adjust the step to ${f.expected}px to keep the staircase even (line with no_doubles draws clean diagonals).`);
+    }
+    for (const f of staircaseRhythmBreaks(flat, w, h, true)) {
+      add('doubles', 'warning', f.x, f.y,
+        `${f.len}px step at (${f.x},${f.y}) breaks the ${f.expected}px rhythm of the ${colorName(f.color)} diagonal.`,
+        `Adjust the step to ${f.expected}px to keep the staircase even (line with no_doubles draws clean diagonals).`);
     }
   }
 
@@ -240,30 +234,38 @@ export function runLint(doc, opts = {}) {
   }
 
   if (rules.includes('symmetry_drift') && doc.symmetry !== 'none') {
-    const checkV = doc.symmetry === 'vertical' || doc.symmetry === 'both';
-    const checkH = doc.symmetry === 'horizontal' || doc.symmetry === 'both';
-    if (checkV) {
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < Math.floor(w / 2); x++) {
-          const m = w - 1 - x;
-          if (flat[y * w + x] !== flat[y * w + m]) {
-            add('symmetry_drift', 'warning', x, y,
-              `(${x},${y}) is ${colorName(flat[y * w + x])} but its mirror (${m},${y}) is ${colorName(flat[y * w + m])}.`,
-              'Redraw with symmetry active, or waive if the asymmetry is deliberate.');
+    // One finding per contiguous asymmetric region, not one per pixel.
+    /** @type {Array<'vertical' | 'horizontal'>} */
+    const axes = [];
+    if (doc.symmetry === 'vertical' || doc.symmetry === 'both') axes.push('vertical');
+    if (doc.symmetry === 'horizontal' || doc.symmetry === 'both') axes.push('horizontal');
+    for (const axis of axes) {
+      const mismatch = new Uint8Array(w * h);
+      if (axis === 'vertical') {
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < Math.floor(w / 2); x++) {
+            if (flat[y * w + x] !== flat[y * w + (w - 1 - x)]) mismatch[y * w + x] = 1;
+          }
+        }
+      } else {
+        for (let y = 0; y < Math.floor(h / 2); y++) {
+          for (let x = 0; x < w; x++) {
+            if (flat[y * w + x] !== flat[(h - 1 - y) * w + x]) mismatch[y * w + x] = 1;
           }
         }
       }
-    }
-    if (checkH) {
-      for (let y = 0; y < Math.floor(h / 2); y++) {
-        const m = h - 1 - y;
-        for (let x = 0; x < w; x++) {
-          if (flat[y * w + x] !== flat[m * w + x]) {
-            add('symmetry_drift', 'warning', x, y,
-              `(${x},${y}) is ${colorName(flat[y * w + x])} but its mirror (${x},${m}) is ${colorName(flat[m * w + x])}.`,
-              'Redraw with symmetry active, or waive if the asymmetry is deliberate.');
-          }
+      for (const comp of components(mismatch, w, h, true)) {
+        let minX = w, minY = h, maxX = 0, maxY = 0;
+        for (const i of comp) {
+          const x = i % w, y = (i - x) / w;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
         }
+        add('symmetry_drift', 'warning', minX, minY,
+          `${comp.length} asymmetric pixel(s) in (${minX},${minY} ${maxX - minX + 1}x${maxY - minY + 1}) do not match their ${axis === 'vertical' ? 'right-side' : 'bottom-side'} mirror.`,
+          'Redraw with symmetry active, or waive with lint_waive if the asymmetry is deliberate.');
       }
     }
   }
@@ -282,7 +284,121 @@ export function runLint(doc, opts = {}) {
     }
   }
 
-  return findings;
+  // Suppress waived findings, then cap per rule.
+  /** @type {Finding[]} */
+  const findings = [];
+  /** @type {Record<string, number>} */
+  const counts = {};
+  let waived = 0;
+  for (const f of all) {
+    const isWaived = doc.waivers.some((wv) =>
+      wv.rule === f.rule && (!wv.mask || (f.x !== null && f.y !== null && wv.mask[f.y * w + f.x] === 1)));
+    if (isWaived) {
+      waived++;
+      continue;
+    }
+    counts[f.rule] = (counts[f.rule] ?? 0) + 1;
+    if (counts[f.rule] <= PER_RULE_CAP) findings.push(f);
+  }
+  return { findings, waived };
+}
+
+/**
+ * Find runs that break the step rhythm of a single-width diagonal staircase:
+ * an interior run whose length differs from its two neighbors when those
+ * neighbors agree. Uniform staircases (all ellipse arcs) produce nothing.
+ * @param {Uint8Array} flat
+ * @param {number} w
+ * @param {number} h
+ * @param {boolean} vertical analyze vertical runs (steep diagonals)
+ * @returns {Array<{x: number, y: number, len: number, expected: number, color: number}>}
+ */
+function staircaseRhythmBreaks(flat, w, h, vertical) {
+  // u runs along the run direction, v across it.
+  const U = vertical ? h : w;
+  const V = vertical ? w : h;
+  /** @param {number} u @param {number} v */
+  const get = (u, v) => (vertical ? flat[u * w + v] : flat[v * w + u]);
+
+  /** @typedef {{v: number, u0: number, u1: number, c: number, lineLike: boolean, next: number, prev: number, dir: number}} Run */
+  /** @type {Run[][]} runs per v-row */
+  const rows = [];
+  /** @type {Run[]} */
+  const runs = [];
+  for (let v = 0; v < V; v++) {
+    /** @type {Run[]} */
+    const row = [];
+    let u = 0;
+    while (u < U) {
+      const c = get(u, v);
+      let u1 = u;
+      while (u1 + 1 < U && get(u1 + 1, v) === c) u1++;
+      if (c > 0) {
+        // Single-width check: at most one pixel touching same color on each side.
+        let above = 0, below = 0;
+        for (let k = u; k <= u1; k++) {
+          if (v > 0 && get(k, v - 1) === c) above++;
+          if (v < V - 1 && get(k, v + 1) === c) below++;
+        }
+        const run = { v, u0: u, u1, c, lineLike: above <= 1 && below <= 1, next: -1, prev: -1, dir: 0 };
+        row.push(run);
+        runs.push(/** @type {Run} */ (run));
+      }
+      u = u1 + 1;
+    }
+    rows.push(row);
+  }
+
+  // Link each run to its diagonal continuation on the next row (overlap of
+  // 0 or 1 pixel, consistent direction).
+  for (const run of runs) {
+    if (!run.lineLike || run.v + 1 >= V) continue;
+    for (const cand of rows[run.v + 1]) {
+      if (cand.c !== run.c || !cand.lineLike || cand.prev !== -1) continue;
+      let dir = 0;
+      if (cand.u0 === run.u1 + 1 || (cand.u0 === run.u1 && cand.u1 > run.u1)) dir = 1;
+      else if (cand.u1 === run.u0 - 1 || (cand.u1 === run.u0 && cand.u0 < run.u0)) dir = -1;
+      if (dir === 0) continue;
+      run.next = runs.indexOf(cand);
+      run.dir = dir;
+      cand.prev = runs.indexOf(run);
+      break;
+    }
+  }
+
+  /** @type {Array<{x: number, y: number, len: number, expected: number, color: number}>} */
+  const breaks = [];
+  for (let i = 0; i < runs.length; i++) {
+    const head = runs[i];
+    // Walk maximal same-direction chains starting at chain heads.
+    if (head.prev !== -1) continue;
+    /** @type {Run[]} */
+    const chain = [head];
+    let cur = head;
+    while (cur.next !== -1 && (chain.length < 2 || cur.dir === chain[chain.length - 2].dir)) {
+      const nxt = runs[cur.next];
+      chain.push(nxt);
+      cur = nxt;
+    }
+    if (chain.length < 3) continue;
+    for (let k = 1; k < chain.length - 1; k++) {
+      const lp = chain[k - 1].u1 - chain[k - 1].u0 + 1;
+      const lc = chain[k].u1 - chain[k].u0 + 1;
+      const ln = chain[k + 1].u1 - chain[k + 1].u0 + 1;
+      if (lp === ln && lc !== lp) {
+        const u = chain[k].u0;
+        const v = chain[k].v;
+        breaks.push({
+          x: vertical ? v : u,
+          y: vertical ? u : v,
+          len: lc,
+          expected: lp,
+          color: chain[k].c,
+        });
+      }
+    }
+  }
+  return breaks;
 }
 
 /**

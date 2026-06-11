@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer } from '../src/server.js';
@@ -93,15 +94,37 @@ test('end to end: create, draw, view, lint, animate, export', async () => {
   const gifContent = /** @type {any[]} */ (gif.content);
   assert.ok(gifContent.some((c) => c.type === 'image' && c.mimeType === 'image/gif'));
 
-  // Exports.
+  // Exports write real files and return the path -- no image in context.
   const pngExport = await client.callTool({ name: 'export', arguments: { doc_id: docId, format: 'png', scale: 8 } });
-  assert.ok(hasImage(pngExport));
-  const ase = await client.callTool({ name: 'export', arguments: { doc_id: docId, format: 'aseprite_json' } });
-  assert.match(textOf(ase), /"frames"/);
+  assert.ok(!hasImage(pngExport), 'export is delivery, not perception');
+  const pngPath = /to (.+\.png) \(/.exec(textOf(pngExport))?.[1];
+  assert.ok(pngPath && fs.existsSync(pngPath), `exported file should exist: ${pngPath}`);
+  assert.deepEqual([...fs.readFileSync(pngPath).subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+  const ase = await client.callTool({
+    name: 'export',
+    arguments: { doc_id: docId, format: 'aseprite_json', return_base64: true },
+  });
+  const asePath = /to (.+\.json) \(/.exec(textOf(ase))?.[1];
+  assert.ok(asePath && fs.existsSync(asePath));
+  assert.ok('frames' in JSON.parse(fs.readFileSync(asePath, 'utf8')));
+  const aseB64 = /** @type {any[]} */ (ase.content)[1]?.text;
+  assert.match(Buffer.from(aseB64, 'base64').toString('utf8'), /"frames"/);
+
+  // Lint waivers persist across passes (the fresh color is unused, so the rule fires).
+  await client.callTool({ name: 'add_palette_color', arguments: { doc_id: docId, hex: '#123456' } });
+  const lint1 = await client.callTool({ name: 'lint', arguments: { doc_id: docId, rules: ['unused_colors'] } });
+  assert.match(textOf(lint1), /unused_colors/);
+  await client.callTool({ name: 'lint_waive', arguments: { doc_id: docId, rule: 'unused_colors', note: 'palette reserved for shading' } });
+  const lint2 = await client.callTool({ name: 'lint', arguments: { doc_id: docId, rules: ['unused_colors'] } });
+  assert.match(textOf(lint2), /no findings/);
+  assert.match(textOf(lint2), /suppressed by waivers/);
+  await client.callTool({ name: 'lint_unwaive', arguments: { doc_id: docId } });
+  const lint3 = await client.callTool({ name: 'lint', arguments: { doc_id: docId, rules: ['unused_colors'] } });
+  assert.match(textOf(lint3), /unused_colors/);
 
   // describe + list_documents.
   const desc = await client.callTool({ name: 'describe', arguments: { doc_id: docId } });
-  assert.match(textOf(desc), /palette \(3\)/);
+  assert.match(textOf(desc), /palette \(4\)/);
   const list = await client.callTool({ name: 'list_documents', arguments: {} });
   assert.match(textOf(list), new RegExp(docId));
 });
@@ -120,6 +143,40 @@ test('symmetry mode mirrors drawing through the tool layer', async () => {
   });
   const viewText = await client.callTool({ name: 'view_text', arguments: { doc_id: docId } });
   assert.match(textOf(viewText), /1\.{6}1/);
+});
+
+test('paste_stamp ignores symmetry by default and warns when opted in', async () => {
+  const { client } = await connect();
+  const created = await client.callTool({
+    name: 'create_document',
+    arguments: { width: 8, height: 8, palette: ['#ff0000', '#00ff00'] },
+  });
+  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  // Asymmetric 2x1 stamp (a "highlight").
+  await client.callTool({
+    name: 'set_pixels',
+    arguments: { doc_id: docId, pixels: [{ x: 0, y: 0, index: 1 }, { x: 1, y: 0, index: 2 }] },
+  });
+  await client.callTool({
+    name: 'copy_region',
+    arguments: { doc_id: docId, region: { rect: { x: 0, y: 0, w: 2, h: 1 } }, name: 'hl' },
+  });
+  await client.callTool({ name: 'clear_region', arguments: { doc_id: docId, region: { rect: { x: 0, y: 0, w: 2, h: 1 } } } });
+  await client.callTool({ name: 'set_symmetry', arguments: { doc_id: docId, mode: 'vertical' } });
+
+  // Default: placed once, mirror side untouched.
+  const safe = await client.callTool({ name: 'paste_stamp', arguments: { doc_id: docId, name: 'hl', x: 1, y: 3 } });
+  assert.equal(safe.isError, undefined);
+  assert.doesNotMatch(textOf(safe), /WARNING/);
+  const rowAfter = await client.callTool({ name: 'view_text', arguments: { doc_id: docId, region: { x: 0, y: 3, w: 8, h: 1 } } });
+  assert.match(textOf(rowAfter), /\.12\.{5}/); // no mirrored copy on the right
+
+  // Opting into mirroring an asymmetric stamp warns.
+  const mirrored = await client.callTool({
+    name: 'paste_stamp',
+    arguments: { doc_id: docId, name: 'hl', x: 1, y: 5, ignore_symmetry: false },
+  });
+  assert.match(textOf(mirrored), /WARNING: symmetry mirrored an asymmetric stamp/);
 });
 
 test('unknown doc ids produce a helpful error', async () => {

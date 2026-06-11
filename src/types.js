@@ -9,6 +9,7 @@
 /** @typedef {{ w: number, h: number, data: Uint8ClampedArray }} Img */
 /** @typedef {{ w: number, h: number, rgba: Uint8ClampedArray }} Reference */
 /** @typedef {{ rule: string, severity: 'info'|'warning', x: number|null, y: number|null, message: string, fix: string }} Finding */
+/** @typedef {{ id: number, rule: string, mask?: Uint8Array, note?: string }} Waiver */
 
 /**
  * Immutable point-in-time copy of everything undo must restore. Cel buffers
@@ -43,8 +44,10 @@
  * @property {Map<string, Snapshot>} checkpoints
  * @property {Map<string, Stamp>} stamps
  * @property {Map<string, Uint8Array>} selections named region masks
+ * @property {Waiver[]} waivers persistent lint suppressions
  * @property {number} nextLayerId
  * @property {number} nextFrameId
+ * @property {number} nextWaiverId
  */
 
 /** @typedef {Pick<Doc, 'width'|'height'|'palette'|'layers'|'frames'|'cels'>} DocLike */

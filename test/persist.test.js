@@ -21,6 +21,9 @@ test('documents round-trip through disk', () => {
   withEdit(doc, () => edits.opAddFrame(doc, { duplicateFrom: 0 }));
   doc.symmetry = 'vertical';
   edits.opCopyRegion(doc, { region: { rect: { x: 2, y: 2, w: 3, h: 3 } }, name: 'bit', cut: false });
+  const waiverMask = new Uint8Array(8 * 8).fill(1);
+  doc.waivers.push({ id: 1, rule: 'orphans', note: 'test' }, { id: 2, rule: 'doubles', mask: waiverMask });
+  doc.nextWaiverId = 3;
   saveDocument(dir, doc);
 
   assert.ok(fs.existsSync(path.join(dir, 'documents', doc.id, 'document.json')));
@@ -37,6 +40,10 @@ test('documents round-trip through disk', () => {
   assert.equal(getCel(loaded, 0, 'L1')[4 * 8 + 3], 2);
   assert.equal(getCel(loaded, 1, 'L1')[4 * 8 + 3], 2); // duplicated frame
   assert.equal(loaded.stamps.get('bit')?.w, 3);
+  assert.equal(loaded.waivers.length, 2);
+  assert.equal(loaded.waivers[0].note, 'test');
+  assert.equal(loaded.waivers[1].mask?.length, 64);
+  assert.equal(loaded.nextWaiverId, 3);
   assert.equal(store2.seq, Number(doc.id.replace('doc', '')));
 
   fs.rmSync(dir, { recursive: true, force: true });

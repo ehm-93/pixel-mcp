@@ -53,16 +53,19 @@ like a normal editor.
 ## Tool surface (~50 tools)
 
 - **Lifecycle** — `create_document`, `open_document` (PNG import + quantize),
-  `export` (png / gif / aseprite_json), `resize_canvas`, `undo`, `redo`,
-  `describe`, `list_documents`, `delete_document`, `set_symmetry`,
-  `set_active_layer`, `set_active_frame`, `checkpoint`
+  `export` (png / gif / aseprite_json — writes a real file to a caller path or
+  `<dataDir>/exports/` and returns the path; `return_base64` for the bytes),
+  `resize_canvas`, `undo`, `redo`, `describe`, `list_documents`,
+  `delete_document`, `set_symmetry`, `set_active_layer`, `set_active_frame`,
+  `checkpoint`
 - **Palette** — `set_palette_color`, `add_palette_color`,
   `remove_palette_color` (remaps pixels), `swap_palette_indices`,
   `generate_ramp` (cool shadows / warm highlights), `replace_color`
 - **Drawing** — `set_pixels`, `line` (pixel-perfect `no_doubles`), `rect`,
   `ellipse`, `flood_fill`, `outline`, `paste_grid`
 - **Regions** — `copy_region` / `cut_region` (named stamps), `paste_stamp`
-  (flip/rotate), `move_region`, `mirror_region`, `shift_layer`,
+  (flip/rotate; ignores symmetry by default so placed content is never
+  silently mirror-corrupted), `move_region`, `mirror_region`, `shift_layer`,
   `clear_region`, `save_selection`
 - **Layers** — `add_layer`, `remove_layer`, `rename_layer`, `reorder_layer`,
   `set_layer_visibility`, `set_layer_lock`, `merge_down`
@@ -70,10 +73,16 @@ like a normal editor.
   `view_window` (zoomed patch + context thumbnail)
 - **References** — `load_reference`, `quantize_reference`, `view_reference`
 - **Animation** — `add_frame`, `remove_frame`, `reorder_frame`,
-  `set_frame_duration`, `copy_cel`, `view_frames` (onion skin), `preview_gif`
-- **Lint** — `lint` with all nine spec rules: orphans, doubles, banding,
+  `set_frame_duration`, `copy_cel`, `view_frames` (onion skin; the model's
+  perception tool for motion), `preview_gif` (human-facing output — clients
+  show a GIF as a single still in model context)
+- **Lint** — `lint` with all nine spec rules (orphans, doubles, banding,
   pillow_shading, unused_colors, near_duplicates, broken_outline,
-  symmetry_drift, stray_alpha
+  symmetry_drift, stray_alpha) plus persistent waivers via `lint_waive` /
+  `lint_unwaive`: judged-and-accepted findings stay suppressed on every
+  later pass. `doubles` flags rhythm breaks in diagonal staircases, not
+  every 2-over-1 step, so ellipses don't light up; `symmetry_drift` reports
+  one finding per contiguous asymmetric region.
 
 Every editing tool returns the changed bounding box plus a render of the
 changed region (4px context) and a whole-canvas thumbnail; pass
@@ -100,6 +109,11 @@ grid 8x8 palette=4
 .111111.
 legend: 1=yellow #f8e030  2=black #202020
 ```
+
+Workflow tip that earned its place in live testing: for a planned sequence of
+edits, pass `render: false` on each call and batch-verify with `view` at
+milestones. Use `view_text` for pixel-exact ground truth and `view` for
+gestalt — the two channels together are the point.
 
 ## Spec deviations and gap-fills
 

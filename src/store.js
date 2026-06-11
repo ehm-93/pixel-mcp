@@ -68,8 +68,10 @@ export function createDocument(store, { width, height, palette }) {
     checkpoints: new Map(),
     stamps: new Map(),
     selections: new Map(),
+    waivers: [],
     nextLayerId: 2,
     nextFrameId: 2,
+    nextWaiverId: 1,
   };
   store.docs.set(id, doc);
   return doc;

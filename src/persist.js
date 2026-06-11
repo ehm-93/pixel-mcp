@@ -100,6 +100,12 @@ export function saveDocument(dataDir, doc) {
       [...doc.stamps].map(([name, s]) => [name, { w: s.w, h: s.h, data: b64(s.data), mask: b64(s.mask) }]),
     ),
     selections: Object.fromEntries([...doc.selections].map(([name, m]) => [name, b64(m)])),
+    waivers: doc.waivers.map((w) => ({
+      id: w.id, rule: w.rule,
+      ...(w.mask ? { mask: b64(w.mask) } : {}),
+      ...(w.note ? { note: w.note } : {}),
+    })),
+    nextWaiverId: doc.nextWaiverId,
   };
   atomicWrite(path.join(dir, 'document.json'), JSON.stringify(meta, null, 2));
 
@@ -216,8 +222,14 @@ function loadDocument(dataDir, docId) {
       }),
     ),
     selections: new Map(Object.entries(meta.selections ?? {}).map(([name, m]) => [name, unb64(/** @type {string} */ (m))])),
+    waivers: (meta.waivers ?? []).map((/** @type {{id: number, rule: string, mask?: string, note?: string}} */ w) => ({
+      id: w.id, rule: w.rule,
+      ...(w.mask ? { mask: unb64(w.mask) } : {}),
+      ...(w.note ? { note: w.note } : {}),
+    })),
     nextLayerId: meta.nextLayerId ?? meta.layers.length + 1,
     nextFrameId: meta.nextFrameId ?? meta.frames.length + 1,
+    nextWaiverId: meta.nextWaiverId ?? 1,
   };
   savedRefs.set(doc, new Map(doc.cels));
   return doc;
