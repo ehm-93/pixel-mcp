@@ -63,6 +63,7 @@ export function createDocument(store, { width, height, palette }) {
     activeLayerId: layer.id,
     activeFrame: 0,
     symmetry: 'none',
+    tileMode: 'none',
     undoStack: [],
     redoStack: [],
     checkpoints: new Map(),
@@ -149,6 +150,7 @@ export function snapshot(doc) {
     activeLayerId: doc.activeLayerId,
     activeFrame: doc.activeFrame,
     symmetry: doc.symmetry,
+    tileMode: doc.tileMode,
   };
 }
 
@@ -166,6 +168,7 @@ export function restoreSnapshot(doc, s) {
   doc.activeLayerId = s.activeLayerId;
   doc.activeFrame = Math.min(s.activeFrame, s.frames.length - 1);
   doc.symmetry = s.symmetry;
+  doc.tileMode = s.tileMode;
 }
 
 /**

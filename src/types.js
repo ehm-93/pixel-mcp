@@ -25,6 +25,7 @@
  * @property {string} activeLayerId
  * @property {number} activeFrame
  * @property {Symmetry} symmetry
+ * @property {Symmetry} tileMode
  */
 
 /**
@@ -39,6 +40,7 @@
  * @property {string} activeLayerId
  * @property {number} activeFrame
  * @property {Symmetry} symmetry
+ * @property {Symmetry} tileMode when set, drawing wraps and the canvas tiles
  * @property {Snapshot[]} undoStack
  * @property {Snapshot[]} redoStack
  * @property {Map<string, Snapshot>} checkpoints

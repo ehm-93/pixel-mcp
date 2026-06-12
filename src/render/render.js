@@ -489,6 +489,40 @@ export function renderWindow(doc, frameIndex, cx, cy, size) {
 }
 
 /**
+ * Render the canvas repeated reps x reps so tiling seams are visible, with
+ * faint red lines marking the tile boundaries. The perception tool for
+ * seamless-texture work: a tile only reads as seamless when you see it tiled.
+ * @param {DocLike} doc
+ * @param {number} frameIndex
+ * @param {number} reps repetitions per side (2 or 3)
+ * @param {number} [scale]
+ * @returns {{img: Img, scale: number, warning: string | null}}
+ */
+export function renderTiled(doc, frameIndex, reps, scale) {
+  const base = compositeDoc(doc, frameIndex);
+  const tw = doc.width * reps;
+  const th = doc.height * reps;
+  const tiled = mk(tw, th);
+  for (let ry = 0; ry < reps; ry++) {
+    for (let rx = 0; rx < reps; rx++) blit(tiled, base, rx * doc.width, ry * doc.height);
+  }
+  const requested = scale ?? defaultScale(Math.max(tw, th));
+  const { scale: s, clamped } = clampScale(requested, tw, th);
+  const img = scaleNearest(checkerUnder(tiled), s);
+  for (let k = 1; k < reps; k++) {
+    const gx = k * doc.width * s;
+    const gy = k * doc.height * s;
+    for (let y = 0; y < img.h; y++) blendPixel(img, gx, y, MARK[0], MARK[1], MARK[2], 110);
+    for (let x = 0; x < img.w; x++) blendPixel(img, x, gy, MARK[0], MARK[1], MARK[2], 110);
+  }
+  return {
+    img: chrome(img),
+    scale: s,
+    warning: clamped ? `Requested scale ${requested} exceeds the ${MAX_RENDER}px render cap; clamped to ${s}.` : null,
+  };
+}
+
+/**
  * Canvas render with lint findings circled in red.
  * @param {DocLike} doc
  * @param {number} frameIndex

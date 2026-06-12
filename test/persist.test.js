@@ -20,6 +20,7 @@ test('documents round-trip through disk', () => {
   withEdit(doc, () => edits.opAddLayer(doc, { name: 'detail' }));
   withEdit(doc, () => edits.opAddFrame(doc, { duplicateFrom: 0 }));
   doc.symmetry = 'vertical';
+  doc.tileMode = 'both';
   edits.opCopyRegion(doc, { region: { rect: { x: 2, y: 2, w: 3, h: 3 } }, name: 'bit', cut: false });
   const waiverMask = new Uint8Array(8 * 8).fill(1);
   doc.waivers.push({ id: 1, rule: 'orphans', note: 'test' }, { id: 2, rule: 'doubles', mask: waiverMask });
@@ -35,6 +36,7 @@ test('documents round-trip through disk', () => {
   assert.ok(loaded);
   assert.equal(loaded.width, 8);
   assert.equal(loaded.symmetry, 'vertical');
+  assert.equal(loaded.tileMode, 'both');
   assert.equal(loaded.layers.length, 2);
   assert.equal(loaded.frames.length, 2);
   assert.equal(getCel(loaded, 0, 'L1')[4 * 8 + 3], 2);

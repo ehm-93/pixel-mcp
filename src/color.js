@@ -137,6 +137,34 @@ export function rotateToward(h, target, amount) {
 }
 
 /**
+ * Linear (sRGB-space) interpolation between two colors. t is clamped to 0..1;
+ * t=0 returns c1, t=1 returns c2. Alpha is interpolated too.
+ * @param {Color} c1
+ * @param {Color} c2
+ * @param {number} t
+ * @returns {{r: number, g: number, b: number, a: number}}
+ */
+export function mixColors(c1, c2, t) {
+  const k = Math.max(0, Math.min(1, t));
+  /** @param {number} x @param {number} y */
+  const lerp = (x, y) => Math.round(x + (y - x) * k);
+  return { r: lerp(c1.r, c2.r), g: lerp(c1.g, c2.g), b: lerp(c1.b, c2.b), a: lerp(c1.a, c2.a) };
+}
+
+/**
+ * Nudge a color in HSL space. Lightness/saturation deltas are added then
+ * clamped to 0..1; hue delta is added and wraps. Alpha is preserved.
+ * @param {Color} c
+ * @param {{dl?: number, ds?: number, dh?: number}} d
+ * @returns {{r: number, g: number, b: number, a: number}}
+ */
+export function adjustColor(c, { dl = 0, ds = 0, dh = 0 }) {
+  const { h, s, l } = rgbToHsl(c.r, c.g, c.b);
+  const rgb = hslToRgb(h + dh, Math.max(0, Math.min(1, s + ds)), Math.max(0, Math.min(1, l + dl)));
+  return { ...rgb, a: c.a };
+}
+
+/**
  * Build a shading ramp around a base color, dark to light. Shadows shift
  * toward cool (blue) and gain saturation; highlights shift toward warm
  * (yellow) and lose a little.

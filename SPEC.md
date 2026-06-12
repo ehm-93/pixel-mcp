@@ -1,6 +1,6 @@
 # Pixel Art Tool Server: Software Specification
 
-Version 0.2 draft (revised after first live agent test: export delivery, lint waivers and rule precision, stamp/symmetry interaction, perception-vs-output split for animation tools)
+Version 0.2 draft (revised after first live agent test: export delivery, lint waivers and rule precision, stamp/symmetry interaction, perception-vs-output split for animation tools; texturing additions: shading/blend/scatter, seamless tile mode, direct image import)
 
 ## 1. Purpose
 
@@ -124,6 +124,8 @@ All tools take `doc_id` unless noted. All editing tools return: the operation re
 | `swap_palette_indices` | a, b | Swaps colors and all pixel references. |
 | `generate_ramp` | base_hex, steps, hue_shift, name | Appends a shading ramp. Hue-shifts shadows toward cool and highlights toward warm by default. |
 | `replace_color` | from_index, to_index, region? | Pixel-level replace, palette untouched. |
+| `mix_palette_colors` | a, b, t, name, into_index? | Append (or overwrite) the sRGB interpolation of two palette colors. The indexed-color stand-in for blending two shades into a real third entry. |
+| `adjust_palette_color` | index, lightness, saturation, hue, as_new, name | HSL nudge of a palette color in place (all pixels using it update) or as a fresh appended variant. Saves the model from hand-computing hex for darken/lighten. |
 
 ### 7.3 Drawing primitives
 
@@ -138,8 +140,14 @@ All accept `layer_id` (default: active layer) and respect document symmetry mode
 | `flood_fill` | x, y, index, contiguous: bool |
 | `outline` | region or layer, index, mode: outside \| inside. Draws a 1px border around all non-transparent pixels. |
 | `paste_grid` | x, y, grid_text. Bulk write of a region using the section 6 format. `.` may mean transparent or skip, controlled by `skip_transparent`. |
+| `shade` | region?, direction: darker \| lighter, steps, mode: ramp \| nearest \| auto. Recolor existing pixels lighter or darker. |
+| `dither_gradient` | region, from_index, to_index, axis: horizontal \| vertical \| radial, pattern: bayer \| checker. Ordered-dither gradient between two palette colors. |
+| `scatter` | region, indices, density, seed, weights?. Stochastic grain: scatter pixels from an index set across a region at a coverage fraction. |
+| `import_image` | png, x, y, width?, height?, palette: document \| extend, dither?, to_layer?, as_stamp?. Drop an external PNG onto the canvas. |
 
 `paste_grid` is the workhorse for initial block-in: the model drafts a region as text and writes it in one call.
+
+`shade`, `dither_gradient`, and `scatter` are the texturing tools, and all three resolve to palette indices — there is no direct-color mode (section 5.4). `shade` moves a pixel along its `ramp` when the color belongs to one, and otherwise snaps to the nearest palette color in the requested lightness direction; this is the indexed-color form of darken/lighten. `dither_gradient` is the indexed-color form of blending: a 50 percent mix of two indices is not a storable third index unless that color exists, so a smooth-looking transition is produced by ordered dithering between the two endpoints (and `mix_palette_colors` exists for when a real in-between entry is wanted instead). `scatter` is deterministic for a given `seed`, so a grain pass can be reproduced exactly — texture work depends on being able to re-run a scatter and get the same noise. All three respect symmetry like other drawing tools (`shade` excepted: it is derived from existing pixels, so it never mirrors). `import_image` fills the gap between `open_document` (which makes a new document) and `quantize_reference` (which is reference-driven and canvas-sized): it resamples a PNG to a target size, maps it to the document palette (optionally extending the palette with median-cut colors), and writes it at a position or stores it as a named stamp.
 
 ### 7.4 Region operations
 
@@ -166,6 +174,7 @@ Regions are specified as a rect, a lasso (pixel list), or `selection` referencin
 | `view_text` | region?, layer?, frame? | Returns grid text. |
 | `view_diff` | since: undo-stack marker | Side-by-side before/after render plus a render highlighting only changed pixels. |
 | `view_window` | cx, cy, size: 16\|32 | Zoomed view of a window, with the full canvas rendered small alongside for context. The intended workflow for 64px+ canvases. |
+| `view_tiled` | reps: 2\|3, scale?, frame? | Renders the canvas repeated reps×reps with the tile boundaries marked, so seams are visible. The perception tool for seamless textures: a tile only reads as seamless when seen tiled. |
 | `checkpoint` | label | Marks the undo stack for later `view_diff` calls. |
 
 ### 7.7 Reference handling
@@ -211,6 +220,7 @@ Rules:
 | `broken_outline` | Gaps in an otherwise closed outline. |
 | `symmetry_drift` | Asymmetric regions while a symmetry mode is set: one finding per contiguous asymmetric region with its pixel count and bounding box, not one per pixel. |
 | `stray_alpha` | Pixels outside the main silhouette (dust). |
+| `tile_seams` | Wrap-edge pairs whose color jump across the seam is both large and sharper than the texture's own interior gradient there. Runs only when a tile mode is set (or the rule is requested explicitly), so it never fires on ordinary sprites. |
 
 Lint findings are advisory. The server never auto-fixes.
 
@@ -224,11 +234,13 @@ Lint findings are advisory. The server never auto-fixes.
 - Background color of the surrounding chrome must be neutral gray, not white, so light palettes stay readable.
 - Every editing tool's response render shows the changed bounding box expanded by 4 px of context, plus a small whole-canvas thumbnail.
 
-## 9. Symmetry mode
+## 9. Symmetry and tile modes
 
 When document symmetry is set, every drawing and region tool mirrors writes across the axis automatically. The axis sits at width/2 (between columns for even widths, on the center column for odd widths). Tools accept `ignore_symmetry: true` per call for deliberate asymmetric details. The `symmetry_drift` lint rule reports violations introduced via `ignore_symmetry` or before the mode was enabled.
 
 `paste_stamp` is the exception: it defaults to ignoring symmetry. Stamps are placed content, not strokes, and mirroring one silently flips deliberate asymmetry — a light-source highlight pasted under symmetry would be corrupted with no error anywhere. Passing `ignore_symmetry: false` opts back into mirroring, and the response warns when the stamp content is asymmetric about the active axis.
+
+Tile mode (`set_tile_mode`, one of `none`, `horizontal`, `vertical`, `both`) supports seamless textures, which are the common case for game tilesets and block art. While set, drawing writes that fall off a tiling edge wrap to the opposite edge, so a stroke drawn across a seam continues on the other side; `horizontal` joins the left and right edges, `vertical` the top and bottom. Tile mode activates the `tile_seams` lint rule and is the subject of `view_tiled`. Tile mode and symmetry are independent and may both be set. Wrapping applies to the per-pixel writes of the drawing primitives; region operations that pre-validate bounds (e.g. `move_region`) reject out-of-bounds placement before wrapping, and layer-wide repositioning across a seam is done with `shift_layer`'s existing `wrap` option.
 
 ## 10. Error handling
 
@@ -261,12 +273,12 @@ This section is guidance for the system prompt of the consuming agent, not serve
 
 ## 13. Non-goals
 
-- No brush dynamics, anti-aliased tools, or blend modes beyond normal.
+- No brush dynamics, anti-aliased tools, or layer compositing blend modes beyond normal. (Color-mixing operations are a separate matter and are supported: `dither_gradient` blends two indices spatially via dithering, and `mix_palette_colors` blends them into a new palette entry. Neither is a layer blend mode.)
 - No automatic "make it better" operations. The server provides perception and precision; judgment stays with the model.
 - No multi-user or concurrent editing.
 
 ## 14. Open questions
 
-- Tile mode: wrap-around rendering and edge-matching lint checks for seamless tiles. Likely v0.2.
+- ~~Tile mode: wrap-around rendering and edge-matching lint checks for seamless tiles. Likely v0.2.~~ Implemented in v0.2: `set_tile_mode` (wrap-aware drawing), `view_tiled` (tiled preview), and the `tile_seams` lint rule (section 9, 7.6, 7.9). Open refinement: edge-match checks currently flag color discontinuity across the wrap; a deeper structural seam check (matching silhouette/feature continuity, not just adjacent color) is still manual.
 - Selective outline color per neighbor (selout shading) as a primitive versus leaving it manual.
 - Whether `quantize_reference` should support posterize-then-cleanup pipelines or stay single-step.

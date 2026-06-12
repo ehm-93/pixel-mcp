@@ -1,9 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { PNG } from 'pngjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer } from '../src/server.js';
+
+/** @param {number} w @param {number} h @param {[number,number,number]} rgb @returns {string} base64 PNG */
+function solidPngB64(w, h, [r, g, b]) {
+  const png = new PNG({ width: w, height: h });
+  for (let i = 0; i < w * h; i++) png.data.set([r, g, b, 255], i * 4);
+  return PNG.sync.write(png).toString('base64');
+}
 
 /** @returns {Promise<{client: Client}>} */
 async function connect() {
@@ -177,6 +185,93 @@ test('paste_stamp ignores symmetry by default and warns when opted in', async ()
     arguments: { doc_id: docId, name: 'hl', x: 1, y: 5, ignore_symmetry: false },
   });
   assert.match(textOf(mirrored), /WARNING: symmetry mirrored an asymmetric stamp/);
+});
+
+test('texture, shading, tiling, and import tools work end to end', async () => {
+  const { client } = await connect();
+  const created = await client.callTool({
+    name: 'create_document',
+    arguments: { width: 16, height: 16, palette: ['#3a2a1a', '#6a4a2a'] },
+  });
+  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  assert.ok(docId);
+
+  // A shading ramp, then darken pixels painted with a ramp color.
+  const ramp = await client.callTool({
+    name: 'generate_ramp',
+    arguments: { doc_id: docId, base_hex: '#8a6a3a', steps: 5, name: 'wood' },
+  });
+  const first = Number(/indices (\d+)-/.exec(textOf(ramp))?.[1]);
+  assert.ok(Number.isInteger(first));
+  await client.callTool({
+    name: 'rect',
+    arguments: { doc_id: docId, x: 0, y: 0, w: 16, h: 16, index: first + 2, filled: true, render: false },
+  });
+  const shaded = await client.callTool({
+    name: 'shade',
+    arguments: { doc_id: docId, direction: 'darker', steps: 1 },
+  });
+  assert.equal(shaded.isError, undefined);
+  assert.match(textOf(shaded), /shade: \d+ pixels changed/);
+
+  // Palette blend + HSL nudge.
+  const mixed = await client.callTool({
+    name: 'mix_palette_colors',
+    arguments: { doc_id: docId, a: 1, b: 2, t: 0.5, name: 'blend' },
+  });
+  assert.match(textOf(mixed), /Mixed colors 1 and 2/);
+  const adjusted = await client.callTool({
+    name: 'adjust_palette_color',
+    arguments: { doc_id: docId, index: 1, lightness: -0.1 },
+  });
+  assert.match(textOf(adjusted), /Palette 1 adjusted/);
+
+  // Dither gradient + seeded scatter for grain.
+  const grad = await client.callTool({
+    name: 'dither_gradient',
+    arguments: { doc_id: docId, region: { rect: { x: 0, y: 0, w: 16, h: 8 } }, from_index: 1, to_index: 2, axis: 'vertical' },
+  });
+  assert.equal(grad.isError, undefined);
+  const scattered = await client.callTool({
+    name: 'scatter',
+    arguments: { doc_id: docId, region: { rect: { x: 0, y: 8, w: 16, h: 8 } }, indices: [1, 2], density: 0.4, seed: 7 },
+  });
+  assert.equal(scattered.isError, undefined);
+  assert.match(textOf(scattered), /seed=7/);
+
+  // Tiling: set mode, render tiled, lint seams.
+  const tm = await client.callTool({ name: 'set_tile_mode', arguments: { doc_id: docId, mode: 'both' } });
+  assert.match(textOf(tm), /Tile mode set to both/);
+  const tiled = await client.callTool({ name: 'view_tiled', arguments: { doc_id: docId, reps: 2 } });
+  assert.ok(hasImage(tiled));
+  assert.match(textOf(tiled), /Tiled 2x2/);
+  const seamLint = await client.callTool({ name: 'lint', arguments: { doc_id: docId, rules: ['tile_seams'] } });
+  assert.equal(seamLint.isError, undefined);
+
+  // Wrap-aware drawing: a pixel off the right edge lands on the left.
+  await client.callTool({
+    name: 'set_pixels',
+    arguments: { doc_id: docId, pixels: [{ x: 16, y: 0, index: 1 }], render: false },
+  });
+  const wrapped = await client.callTool({ name: 'view_text', arguments: { doc_id: docId, region: { x: 0, y: 0, w: 1, h: 1 } } });
+  assert.match(textOf(wrapped), /grid 1x1/);
+
+  // Import an external PNG onto the canvas and as a stamp.
+  const imp = await client.callTool({
+    name: 'import_image',
+    arguments: { doc_id: docId, png_base64: solidPngB64(4, 4, [10, 200, 90]), x: 2, y: 2, palette: 'extend' },
+  });
+  assert.equal(imp.isError, undefined);
+  assert.match(textOf(imp), /Palette extended/);
+  const stamped = await client.callTool({
+    name: 'import_image',
+    arguments: { doc_id: docId, png_base64: solidPngB64(3, 3, [200, 10, 10]), as_stamp: 'imported' },
+  });
+  assert.match(textOf(stamped), /as stamp 'imported'/);
+
+  const desc = await client.callTool({ name: 'describe', arguments: { doc_id: docId } });
+  assert.match(textOf(desc), /tile=both/);
+  assert.match(textOf(desc), /stamps: imported/);
 });
 
 test('unknown doc ids produce a helpful error', async () => {

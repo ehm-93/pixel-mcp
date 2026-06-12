@@ -11,7 +11,10 @@ import { getCel } from './store.js';
 export const ALL_RULES = [
   'orphans', 'doubles', 'banding', 'pillow_shading', 'unused_colors',
   'near_duplicates', 'broken_outline', 'symmetry_drift', 'stray_alpha',
+  'tile_seams',
 ];
+
+const SEAM_DELTA_E = 20;
 
 const PER_RULE_CAP = 50;
 
@@ -280,6 +283,46 @@ export function runLint(doc, opts = {}) {
         add('stray_alpha', 'warning', x, y,
           `${comp.length} stray pixel${comp.length > 1 ? 's' : ''} near (${x},${y}) detached from the main silhouette.`,
           'Erase the dust with clear_region, or connect it to the shape.');
+      }
+    }
+  }
+
+  if (rules.includes('tile_seams')) {
+    // A seam is a wrap-edge pair whose color jump is both large and sharper
+    // than the texture's own interior gradient there. Only meaningful when the
+    // doc tiles; if the rule is asked for explicitly we assume both axes.
+    const tm = doc.tileMode ?? 'none';
+    const explicit = (opts.rules ?? []).includes('tile_seams');
+    const wrapX = tm === 'horizontal' || tm === 'both' || (tm === 'none' && explicit);
+    const wrapY = tm === 'vertical' || tm === 'both' || (tm === 'none' && explicit);
+    /**
+     * @param {number} aI edge pixel @param {number} bI opposite edge pixel
+     * @param {number} inA a's inward neighbor @param {number} inB b's inward neighbor
+     */
+    const isSeam = (aI, bI, inA, inB) => {
+      if (flat[aI] <= 0 || flat[bI] <= 0) return false;
+      const de = deltaE(doc.palette[flat[aI]], doc.palette[flat[bI]]);
+      if (de <= SEAM_DELTA_E) return false;
+      const dA = flat[inA] > 0 ? deltaE(doc.palette[flat[aI]], doc.palette[flat[inA]]) : 0;
+      const dB = flat[inB] > 0 ? deltaE(doc.palette[flat[bI]], doc.palette[flat[inB]]) : 0;
+      return de > 1.5 * Math.max(dA, dB);
+    };
+    if (wrapX && w >= 2) {
+      for (let y = 0; y < h; y++) {
+        if (isSeam(y * w + (w - 1), y * w, y * w + (w - 2), y * w + 1)) {
+          add('tile_seams', 'warning', w - 1, y,
+            `Horizontal tiling seam at (${w - 1},${y}): right edge ${colorName(flat[y * w + (w - 1)])} and left edge ${colorName(flat[y * w])} do not continue across the wrap.`,
+            'Blend the left and right edges so they meet, or shift_layer (wrap) to move the seam into a flatter area.');
+        }
+      }
+    }
+    if (wrapY && h >= 2) {
+      for (let x = 0; x < w; x++) {
+        if (isSeam((h - 1) * w + x, x, (h - 2) * w + x, w + x)) {
+          add('tile_seams', 'warning', x, h - 1,
+            `Vertical tiling seam at (${x},${h - 1}): bottom edge ${colorName(flat[(h - 1) * w + x])} and top edge ${colorName(flat[x])} do not continue across the wrap.`,
+            'Blend the top and bottom edges so they meet, or shift_layer (wrap) to move the seam into a flatter area.');
+        }
       }
     }
   }

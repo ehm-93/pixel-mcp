@@ -38,7 +38,7 @@ successful edit, and loaded on boot:
 ```
 <dataDir>/
   documents/<docId>/
-    document.json    # size, palette, layers, frames, symmetry, stamps, selections
+    document.json    # size, palette, layers, frames, symmetry, tile mode, stamps, selections
     cels/<frame>__<layer>.bin   # raw palette-index buffers
     preview.png      # composited frame 0, human-viewable
   refs/<refId>.png   # loaded reference images
@@ -50,19 +50,25 @@ on Windows, `~/Library/Application Support/pixel-mcp` on macOS,
 `PIXEL_MCP_DATA_DIR`. Undo/redo stacks and checkpoints are in-memory only,
 like a normal editor.
 
-## Tool surface (~50 tools)
+## Tool surface (~60 tools)
 
 - **Lifecycle** — `create_document`, `open_document` (PNG import + quantize),
   `export` (png / gif / aseprite_json — writes a real file to a caller path or
   `<dataDir>/exports/` and returns the path; `return_base64` for the bytes),
   `resize_canvas`, `undo`, `redo`, `describe`, `list_documents`,
-  `delete_document`, `set_symmetry`, `set_active_layer`, `set_active_frame`,
-  `checkpoint`
+  `delete_document`, `set_symmetry`, `set_tile_mode`, `set_active_layer`,
+  `set_active_frame`, `checkpoint`
 - **Palette** — `set_palette_color`, `add_palette_color`,
   `remove_palette_color` (remaps pixels), `swap_palette_indices`,
-  `generate_ramp` (cool shadows / warm highlights), `replace_color`
+  `generate_ramp` (cool shadows / warm highlights), `replace_color`,
+  `mix_palette_colors` (blend two entries into a third), `adjust_palette_color`
+  (HSL nudge in place or as a new variant)
 - **Drawing** — `set_pixels`, `line` (pixel-perfect `no_doubles`), `rect`,
   `ellipse`, `flood_fill`, `outline`, `paste_grid`
+- **Shading & texture** — `shade` (ramp-step or nearest-snap darken/lighten),
+  `dither_gradient` (ordered-dither blend between two indices), `scatter`
+  (seeded grain/noise from an index set), `import_image` (drop an external PNG
+  onto a layer or store it as a stamp)
 - **Regions** — `copy_region` / `cut_region` (named stamps), `paste_stamp`
   (flip/rotate; ignores symmetry by default so placed content is never
   silently mirror-corrupted), `move_region`, `mirror_region`, `shift_layer`,
@@ -70,19 +76,21 @@ like a normal editor.
 - **Layers** — `add_layer`, `remove_layer`, `rename_layer`, `reorder_layer`,
   `set_layer_visibility`, `set_layer_lock`, `merge_down`
 - **Viewing** — `view`, `view_text`, `view_diff` (vs. checkpoint),
-  `view_window` (zoomed patch + context thumbnail)
+  `view_window` (zoomed patch + context thumbnail), `view_tiled` (NxN repeat
+  with seams marked — the perception tool for seamless textures)
 - **References** — `load_reference`, `quantize_reference`, `view_reference`
 - **Animation** — `add_frame`, `remove_frame`, `reorder_frame`,
   `set_frame_duration`, `copy_cel`, `view_frames` (onion skin; the model's
   perception tool for motion), `preview_gif` (human-facing output — clients
   show a GIF as a single still in model context)
-- **Lint** — `lint` with all nine spec rules (orphans, doubles, banding,
+- **Lint** — `lint` with all ten spec rules (orphans, doubles, banding,
   pillow_shading, unused_colors, near_duplicates, broken_outline,
-  symmetry_drift, stray_alpha) plus persistent waivers via `lint_waive` /
-  `lint_unwaive`: judged-and-accepted findings stay suppressed on every
-  later pass. `doubles` flags rhythm breaks in diagonal staircases, not
-  every 2-over-1 step, so ellipses don't light up; `symmetry_drift` reports
-  one finding per contiguous asymmetric region.
+  symmetry_drift, stray_alpha, tile_seams) plus persistent waivers via
+  `lint_waive` / `lint_unwaive`: judged-and-accepted findings stay suppressed
+  on every later pass. `doubles` flags rhythm breaks in diagonal staircases,
+  not every 2-over-1 step, so ellipses don't light up; `symmetry_drift` reports
+  one finding per contiguous asymmetric region; `tile_seams` only fires when a
+  tile mode is set, so ordinary sprites stay quiet.
 
 Every editing tool returns the changed bounding box plus a render of the
 changed region (4px context) and a whole-canvas thumbnail; pass

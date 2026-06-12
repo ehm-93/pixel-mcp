@@ -1,11 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PNG } from 'pngjs';
 import { createStore, createDocument, getCel, withEdit, undo, redo } from '../src/store.js';
 import * as edits from '../src/edits.js';
 
 /** @param {number} [w] @param {number} [h] */
 function makeDoc(w = 8, h = 8) {
   return createDocument(createStore(), { width: w, height: h, palette: ['#ff0000', '#00ff00', '#0000ff'] });
+}
+
+/** @param {string[]} hex @param {number} [w] @param {number} [h] */
+function makeDocPalette(hex, w = 8, h = 8) {
+  return createDocument(createStore(), { width: w, height: h, palette: hex });
+}
+
+/** A small opaque PNG buffer of a solid color. @param {number} w @param {number} h @param {[number,number,number]} rgb */
+function solidPng(w, h, [r, g, b]) {
+  const png = new PNG({ width: w, height: h });
+  for (let i = 0; i < w * h; i++) png.data.set([r, g, b, 255], i * 4);
+  return PNG.sync.write(png);
 }
 
 test('set_pixels writes and reports the changed bbox', () => {
@@ -200,6 +213,103 @@ test('resize_canvas anchors content and fills new area with transparent', () => 
   assert.equal(cel[2 * 8 + 2], 1);
   assert.equal(cel[5 * 8 + 5], 1);
   assert.equal(cel[6 * 8 + 6], 0);
+});
+
+test('shade steps a ramp color along its ramp', () => {
+  const doc = makeDocPalette(['#202020']);
+  const r = withEdit(doc, () => edits.opGenerateRamp(doc, { baseHex: '#808080', steps: 5, name: 'gray' }));
+  const mid = r.first + 2;
+  withEdit(doc, () => edits.opSetPixels(doc, { pixels: [{ x: 0, y: 0, index: mid }] }));
+  withEdit(doc, () => edits.opShade(doc, { direction: 'darker', steps: 1 }));
+  assert.equal(getCel(doc, 0, 'L1')[0], mid - 1); // one step darker within the ramp
+  withEdit(doc, () => edits.opShade(doc, { direction: 'lighter', steps: 2 }));
+  assert.equal(getCel(doc, 0, 'L1')[0], mid + 1); // back up two steps from mid-1
+});
+
+test('shade nearest-snaps when the color is not in a ramp', () => {
+  const doc = makeDocPalette(['#000000', '#808080', '#ffffff']); // 1 black, 2 gray, 3 white
+  withEdit(doc, () => edits.opSetPixels(doc, { pixels: [{ x: 0, y: 0, index: 2 }] }));
+  withEdit(doc, () => edits.opShade(doc, { direction: 'darker' }));
+  assert.equal(getCel(doc, 0, 'L1')[0], 1); // gray -> nearest darker = black
+  withEdit(doc, () => edits.opShade(doc, { direction: 'lighter' }));
+  assert.equal(getCel(doc, 0, 'L1')[0], 2); // black -> nearest lighter = gray
+});
+
+test('shade reports pixels it could not move', () => {
+  const doc = makeDocPalette(['#000000', '#ffffff']);
+  withEdit(doc, () => edits.opSetPixels(doc, { pixels: [{ x: 0, y: 0, index: 1 }] })); // black, already darkest
+  const res = withEdit(doc, () => edits.opShade(doc, { direction: 'darker' }));
+  assert.equal(res.changed, 0);
+  assert.equal(res.skipped, 1);
+});
+
+test('mix_palette_colors appends the interpolated shade', () => {
+  const doc = makeDocPalette(['#000000', '#ffffff']);
+  const idx = withEdit(doc, () => edits.opMixPaletteColors(doc, { a: 1, b: 2, t: 0.5, name: 'mid' }));
+  assert.equal(idx, 3);
+  assert.ok(Math.abs(doc.palette[3].r - 128) <= 1);
+  assert.equal(doc.palette[3].name, 'mid');
+});
+
+test('adjust_palette_color darkens in place and keeps the ramp tag', () => {
+  const doc = makeDocPalette(['#202020']);
+  const r = withEdit(doc, () => edits.opGenerateRamp(doc, { baseHex: '#808080', steps: 3, name: 'gray' }));
+  const before = doc.palette[r.first].r;
+  withEdit(doc, () => edits.opAdjustPaletteColor(doc, { index: r.first, lightness: -0.1 }));
+  assert.ok(doc.palette[r.first].r < before);
+  assert.equal(doc.palette[r.first].ramp, 'gray'); // membership preserved
+});
+
+test('dither_gradient lays a two-tone ramp across the region', () => {
+  const doc = makeDocPalette(['#000000', '#ffffff'], 4, 4);
+  withEdit(doc, () => edits.opDitherGradient(doc, { region: { rect: { x: 0, y: 0, w: 4, h: 4 } }, from: 1, to: 2, axis: 'horizontal' }));
+  const cel = getCel(doc, 0, 'L1');
+  assert.equal(cel[0], 1); // left edge = from
+  assert.equal(cel[3], 2); // right edge = to
+});
+
+test('scatter is deterministic for a given seed', () => {
+  const a = makeDoc();
+  const b = makeDoc();
+  const opts = { region: { rect: { x: 0, y: 0, w: 8, h: 8 } }, indices: [1], density: 0.5, seed: 42 };
+  const ra = withEdit(a, () => edits.opScatter(a, { ...opts }));
+  const rb = withEdit(b, () => edits.opScatter(b, { ...opts }));
+  assert.deepEqual([...getCel(a, 0, 'L1')], [...getCel(b, 0, 'L1')]);
+  assert.ok(ra.changed > 0 && ra.changed < 64); // partial coverage
+  assert.equal(ra.changed, rb.changed);
+});
+
+test('tile mode wraps writes off the tiling edge', () => {
+  const doc = makeDoc();
+  doc.tileMode = 'horizontal';
+  const res = withEdit(doc, () => edits.opSetPixels(doc, { pixels: [{ x: 8, y: 0, index: 1 }] }));
+  assert.equal(res.changed, 1);
+  assert.equal(getCel(doc, 0, 'L1')[0], 1); // x=8 wrapped to x=0
+});
+
+test('tile mode does not wrap the non-tiling axis', () => {
+  const doc = makeDoc();
+  doc.tileMode = 'horizontal';
+  assert.throws(
+    () => withEdit(doc, () => edits.opSetPixels(doc, { pixels: [{ x: 0, y: 8, index: 1 }] })),
+    /out of bounds/,
+  );
+});
+
+test('import_image writes external pixels mapped to the document palette', () => {
+  const doc = makeDocPalette(['#ff0000', '#0000ff']); // 1 red, 2 blue
+  const res = withEdit(doc, () => edits.opImportImage(doc, { pngBytes: solidPng(2, 2, [255, 0, 0]), x: 1, y: 1 }));
+  assert.equal(res.changed, 4);
+  assert.equal(getCel(doc, 0, 'L1')[1 * 8 + 1], 1); // red -> index 1
+});
+
+test('import_image with extend appends colors; as_stamp stores a stamp', () => {
+  const doc = makeDocPalette(['#00ff00']);
+  const res = withEdit(doc, () => edits.opImportImage(doc, { pngBytes: solidPng(3, 3, [200, 50, 50]), palette: 'extend', asStamp: 'tex' }));
+  assert.ok(res.extended >= 1);
+  assert.equal(res.asStamp, 'tex');
+  assert.ok(doc.stamps.has('tex'));
+  assert.equal(doc.stamps.get('tex')?.w, 3);
 });
 
 test('frames duplicate cels and keep undo coverage', () => {

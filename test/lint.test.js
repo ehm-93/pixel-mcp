@@ -123,3 +123,28 @@ test('a clean sprite produces no orphan/doubles/stray findings', () => {
   const { findings } = runLint(doc, { rules: ['orphans', 'doubles', 'stray_alpha', 'broken_outline'] });
   assert.deepEqual(findings, []);
 });
+
+test('tile_seams: a non-wrapping gradient is flagged at the wrap edge', () => {
+  const doc = createDocument(createStore(), { width: 4, height: 4, palette: ['#303030', '#606060', '#909090', '#c0c0c0'] });
+  doc.tileMode = 'horizontal';
+  for (let x = 0; x < 4; x++) withEdit(doc, () => edits.opRect(doc, { x, y: 0, w: 1, h: 4, index: x + 1, filled: true }));
+  const { findings } = runLint(doc, { rules: ['tile_seams'] });
+  assert.ok(findings.length >= 1);
+  assert.ok(findings.every((f) => f.x === 3));
+  assert.match(findings[0].message, /Horizontal tiling seam/);
+});
+
+test('tile_seams: a flat fill tiles seamlessly (no findings)', () => {
+  const doc = createDocument(createStore(), { width: 4, height: 4, palette: ['#808080'] });
+  doc.tileMode = 'both';
+  withEdit(doc, () => edits.opRect(doc, { x: 0, y: 0, w: 4, h: 4, index: 1, filled: true }));
+  const { findings } = runLint(doc, { rules: ['tile_seams'] });
+  assert.equal(findings.length, 0);
+});
+
+test('tile_seams: stays silent on a non-tiling document by default', () => {
+  const doc = createDocument(createStore(), { width: 4, height: 4, palette: ['#000000', '#ffffff'] });
+  withEdit(doc, () => edits.opRect(doc, { x: 0, y: 0, w: 1, h: 4, index: 2, filled: true }));
+  const { findings } = runLint(doc); // full default lint, tileMode none
+  assert.equal(findings.filter((f) => f.rule === 'tile_seams').length, 0);
+});

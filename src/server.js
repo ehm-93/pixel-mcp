@@ -17,7 +17,7 @@ import * as edits from './edits.js';
 import {
   compositeDoc, flattenIndices, checkerUnder, scaleNearest, imgFromIndices,
   renderView, renderPatch, renderThumb, renderDiff, renderStrip, renderWindow,
-  renderLint, renderReference, toPngB64, toPngBuffer, chrome, clampScale,
+  renderLint, renderReference, renderTiled, toPngB64, toPngBuffer, chrome, clampScale,
 } from './render/render.js';
 import { encodeGif } from './render/gif.js';
 import { decodePng, boxResample, medianCut, mapToPalette } from './quantize.js';
@@ -140,7 +140,7 @@ export function buildServer(opts = {}) {
       }
     }
     const lines = [
-      `${doc.id}: ${doc.width}x${doc.height}, ${doc.frames.length} frame(s), symmetry=${doc.symmetry}, active layer=${doc.activeLayerId}, active frame=${doc.activeFrame}`,
+      `${doc.id}: ${doc.width}x${doc.height}, ${doc.frames.length} frame(s), symmetry=${doc.symmetry}, tile=${doc.tileMode}, active layer=${doc.activeLayerId}, active frame=${doc.activeFrame}`,
       `palette (${doc.palette.length}):`,
       ...doc.palette.map((c, i) =>
         `  ${i}: ${i === 0 ? 'transparent' : toHex(c)}${c.name && i !== 0 ? ` "${c.name}"` : ''}${c.ramp ? ` ramp=${c.ramp}` : ''} used=${usage[i]}`),
@@ -337,6 +337,16 @@ export function buildServer(opts = {}) {
       return [text(`Symmetry set to ${a.mode}.`)];
     });
 
+  reg('set_tile_mode',
+    "Set seamless-tiling mode. While set, drawing tools wrap across the tiling edges (a stroke off one side continues on the opposite side) and the tile_seams lint rule activates. 'horizontal' tiles left-right, 'vertical' top-bottom, 'both' for a full repeat. Use view_tiled to check seams.",
+    { doc_id: zDoc, mode: z.enum(['none', 'horizontal', 'vertical', 'both']) },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      withEdit(doc, () => { doc.tileMode = a.mode; });
+      save(doc);
+      return [text(`Tile mode set to ${a.mode}.${a.mode !== 'none' ? ' Check seams with view_tiled and lint rule tile_seams.' : ''}`)];
+    });
+
   reg('set_active_layer', 'Set the default target layer for editing tools.',
     { doc_id: zDoc, layer: z.string().describe('Layer id or name') },
     (a) => {
@@ -426,6 +436,45 @@ export function buildServer(opts = {}) {
       return [text(`Ramp '${r.name}' added at indices ${r.first}-${r.last}: ${swatches}`)];
     });
 
+  reg('mix_palette_colors',
+    'Blend two palette colors and store the result. The indexed-color way to make an in-between shade: t interpolates from color a (0) to color b (1). Appends a new entry by default, or overwrites into_index.',
+    {
+      doc_id: zDoc,
+      a: zIndex, b: zIndex,
+      t: z.number().min(0).max(1).optional().describe('Blend amount, 0=a .. 1=b (default 0.5)'),
+      name: z.string().optional(),
+      into_index: zIndex.optional().describe('Overwrite this existing entry instead of appending'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const index = withEdit(doc, () => edits.opMixPaletteColors(doc, { a: a.a, b: a.b, t: a.t, name: a.name, intoIndex: a.into_index }));
+      save(doc);
+      const c = doc.palette[index];
+      return [text(`Mixed colors ${a.a} and ${a.b} (t=${a.t ?? 0.5}) -> palette ${index} ${toHex(c)}${c.name ? ` "${c.name}"` : ''}.`)];
+    });
+
+  reg('adjust_palette_color',
+    'Nudge a palette color in HSL space: darken/lighten via lightness, shift saturation or hue. Saves the model from hand-computing hex. Edits in place (all pixels using it update), or appends a fresh variant with as_new.',
+    {
+      doc_id: zDoc,
+      index: zIndex,
+      lightness: z.number().min(-1).max(1).optional().describe('Add to lightness, -1..1 (negative darkens)'),
+      saturation: z.number().min(-1).max(1).optional().describe('Add to saturation, -1..1'),
+      hue: z.number().min(-360).max(360).optional().describe('Rotate hue, degrees'),
+      as_new: z.boolean().optional().describe('Append a new entry instead of editing in place (default false)'),
+      name: z.string().optional(),
+      render: zRender,
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const index = withEdit(doc, () => edits.opAdjustPaletteColor(doc, { index: a.index, lightness: a.lightness, saturation: a.saturation, hue: a.hue, asNew: a.as_new, name: a.name }));
+      save(doc);
+      const c = doc.palette[index];
+      const parts = [text(`${a.as_new ? `Added adjusted variant as palette ${index}` : `Palette ${index} adjusted`}: ${toHex(c)}${c.name ? ` "${c.name}"` : ''}.`)];
+      if (a.render !== false) parts.push(png(chrome(renderThumb(doc, doc.activeFrame, 256))));
+      return parts;
+    });
+
   reg('replace_color', 'Replace every pixel of one palette index with another on a layer (palette untouched). Optionally restricted to a region.',
     { doc_id: zDoc, from_index: zIndex, to_index: zIndex, region: zRegion.optional(), layer: zLayer, frame: zFrame, render: zRender },
     (a) => {
@@ -511,6 +560,99 @@ export function buildServer(opts = {}) {
       const res = withEdit(doc, () => edits.opPasteGrid(doc, { x: a.x, y: a.y, gridText: a.grid_text, skipTransparent: a.skip_transparent, ...editOpts(a) }));
       save(doc);
       return editResponse(doc, 'paste_grid', res, a, `(grid was ${res.w}x${res.h})`);
+    });
+
+  // --------------------------------------------------------------------------
+  // Shading, texture, and import
+  // --------------------------------------------------------------------------
+
+  reg('shade',
+    "Darken or lighten existing pixels. A pixel whose color is part of a ramp steps along that ramp; otherwise it snaps to the nearest palette color in that direction. mode 'ramp' only moves ramp colors, 'nearest' ignores ramps, 'auto' (default) does ramp-then-nearest. Operates on the whole layer unless a region is given.",
+    {
+      doc_id: zDoc,
+      region: zRegion.optional(),
+      direction: z.enum(['darker', 'lighter']),
+      steps: z.number().int().min(1).max(16).optional().describe('How many shades to move (default 1)'),
+      mode: z.enum(['ramp', 'nearest', 'auto']).optional().describe('Default auto'),
+      layer: zLayer,
+      frame: zFrame,
+      render: zRender,
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opShade(doc, { region: a.region, direction: a.direction, steps: a.steps, mode: a.mode, layer: a.layer, frame: a.frame }));
+      save(doc);
+      const extra = res.skipped ? `${res.skipped} pixel(s) had no ${a.direction} shade available.` : '';
+      return editResponse(doc, 'shade', res, a, extra);
+    });
+
+  reg('dither_gradient',
+    'Fill a region with an ordered-dither gradient between two palette colors. The indexed-color way to blend a smooth-looking transition: from_index at one end, to_index at the other. axis horizontal/vertical/radial; pattern bayer (4x4, smoother) or checker (2x2, coarser). Either index may be 0 to fade to/from transparent.',
+    {
+      ...editShape,
+      region: zRegion,
+      from_index: zIndex, to_index: zIndex,
+      axis: z.enum(['horizontal', 'vertical', 'radial']).optional().describe('Default horizontal'),
+      pattern: z.enum(['bayer', 'checker']).optional().describe('Default bayer'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opDitherGradient(doc, { region: a.region, from: a.from_index, to: a.to_index, axis: a.axis, pattern: a.pattern, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'dither_gradient', res, a);
+    });
+
+  reg('scatter',
+    'Randomly scatter pixels from a set of palette indices across a region, at the given coverage density (0-1). For grain and noise: stone, dirt, wood texture. Deterministic for a given seed, so the same call reproduces the same grain. weights biases which indices are picked.',
+    {
+      ...editShape,
+      region: zRegion,
+      indices: z.array(zIndex).min(1).describe('Palette indices to scatter (index 0 carves transparent holes)'),
+      density: z.number().min(0).max(1).optional().describe('Fraction of region pixels to paint (default 0.5)'),
+      seed: z.number().int().optional().describe('RNG seed for reproducibility (default 0)'),
+      weights: z.array(z.number().min(0)).optional().describe('Relative pick weight per index (must match indices length)'),
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opScatter(doc, { region: a.region, indices: a.indices, density: a.density, seed: a.seed, weights: a.weights, ...editOpts(a) }));
+      save(doc);
+      return editResponse(doc, 'scatter', res, a, `seed=${a.seed ?? 0}`);
+    });
+
+  reg('import_image',
+    "Import an external PNG onto the canvas. Resamples to width x height (default native size), maps to the document palette ('document') or extends the palette with median-cut colors ('extend'), then writes it to a layer at (x,y). With as_stamp it is stored as a named stamp instead (place later with paste_stamp). Unlike open_document (new doc) this drops pixels into the current canvas.",
+    {
+      doc_id: zDoc,
+      png_base64: z.string().describe('PNG file content, base64-encoded'),
+      x: z.number().int().optional().describe('Left edge to place at (default 0)'),
+      y: z.number().int().optional().describe('Top edge to place at (default 0)'),
+      width: z.number().int().min(1).max(256).optional().describe('Resample width (default native)'),
+      height: z.number().int().min(1).max(256).optional().describe('Resample height (default native)'),
+      palette: z.enum(['document', 'extend']).optional().describe("Default document; 'extend' appends extracted colors"),
+      max_colors: z.number().int().min(2).max(32).optional().describe("extend mode: colors to extract (default 16)"),
+      dither: z.enum(['none', 'ordered']).optional().describe('Default none'),
+      layer: zLayer,
+      frame: zFrame,
+      as_stamp: z.string().optional().describe('Store as a named stamp instead of writing to a layer'),
+      skip_transparent: z.boolean().optional().describe("Treat transparent source pixels as skip (default true)"),
+      clip: zClip,
+      render: zRender,
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const res = withEdit(doc, () => edits.opImportImage(doc, {
+        pngBytes: Buffer.from(a.png_base64, 'base64'),
+        x: a.x, y: a.y, width: a.width, height: a.height,
+        palette: a.palette, maxColors: a.max_colors, dither: a.dither,
+        layer: a.layer, frame: a.frame, asStamp: a.as_stamp,
+        skipTransparent: a.skip_transparent, clip: a.clip,
+      }));
+      save(doc);
+      const ext = res.extended ? ` Palette extended by ${res.extended} color(s).` : '';
+      if (res.asStamp) {
+        return [text(`Imported ${res.w}x${res.h} image as stamp '${res.asStamp}'.${ext} Place it with paste_stamp.`)];
+      }
+      return editResponse(doc, 'import_image', res, a, `(image was ${res.w}x${res.h}).${ext}`);
     });
 
   // --------------------------------------------------------------------------
@@ -783,6 +925,25 @@ export function buildServer(opts = {}) {
       const { img, window } = renderWindow(doc, frameIndex, a.cx, a.cy, a.size);
       return [
         text(`Window (${window.x},${window.y} ${window.w}x${window.h}) at ${a.size === 16 ? 32 : 16}x zoom; thumbnail marks the window in red.`),
+        png(img),
+      ];
+    });
+
+  reg('view_tiled',
+    'Render the canvas repeated reps x reps so tiling seams are visible, with the tile boundaries marked in faint red. The perception tool for seamless textures — a tile only reads as seamless when you see it tiled. Pairs with set_tile_mode and the tile_seams lint rule.',
+    {
+      doc_id: zDoc,
+      reps: z.union([z.literal(2), z.literal(3)]).optional().describe('Repetitions per side (default 2)'),
+      scale: z.number().int().min(1).optional().describe('Default: tiled image longer side scaled to ~320-640px'),
+      frame: zFrame,
+    },
+    (a) => {
+      const doc = getDoc(store, a.doc_id);
+      const frameIndex = resolveFrame(doc, a.frame);
+      const reps = a.reps ?? 2;
+      const { img, scale, warning } = renderTiled(doc, frameIndex, reps, a.scale);
+      return [
+        text(`Tiled ${reps}x${reps} at ${scale}x (tile=${doc.tileMode}); boundaries marked in red.${warning ? ` ${warning}` : ''}`),
         png(img),
       ];
     });

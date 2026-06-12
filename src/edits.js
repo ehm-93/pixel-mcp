@@ -1,6 +1,11 @@
 import { MAX_DIM, MAX_LAYERS, MAX_PALETTE } from './constants.js';
 import { UserError, check, must } from './errors.js';
-import { parseHex, generateRamp } from './color.js';
+import {
+  parseHex, generateRamp, mixColors, adjustColor,
+  rgbToHsl, hslToRgb, luminance, deltaE,
+} from './color.js';
+import { mulberry32, weightedPick } from './rng.js';
+import { decodePng, boxResample, medianCut, mapToPalette } from './quantize.js';
 import { parseGrid } from './grid.js';
 import {
   linePoints, pixelPerfect, rectPoints, ellipsePoints, floodPoints,
@@ -9,12 +14,17 @@ import {
 import { celKey, getCel, celForWrite, resolveLayer, resolveFrame, checkFrameCount } from './store.js';
 
 /** @typedef {import('./types.js').Doc} Doc */
+/** @typedef {import('./types.js').Color} Color */
 /** @typedef {import('./types.js').Layer} Layer */
 /** @typedef {import('./types.js').Rect} Rect */
 /** @typedef {import('./types.js').Write} Write */
 /** @typedef {import('./types.js').RegionSpec} RegionSpec */
 /** @typedef {{clip?: boolean, ignoreSymmetry?: boolean}} WriteOpts */
 /** @typedef {{changed: number, bbox: Rect | null}} EditResult */
+
+// Ordered-dither threshold matrices (normalized by their cell count).
+const BAYER2 = [[0, 2], [3, 1]];
+const BAYER4 = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
 /**
  * @param {Doc} doc
@@ -69,11 +79,24 @@ export function applyWrites(doc, frameIndex, layer, writes, opts = {}) {
       );
     }
   }
-  let inBounds = writes;
+  // Tile mode: wrap writes that fall off a tiling edge to the opposite edge so
+  // a stroke drawn across a seam continues on the other side. Non-tiling axes
+  // still honor the bounds/clip policy below.
+  let placed = writes;
+  if (doc.tileMode && doc.tileMode !== 'none') {
+    const wrapX = doc.tileMode === 'horizontal' || doc.tileMode === 'both';
+    const wrapY = doc.tileMode === 'vertical' || doc.tileMode === 'both';
+    placed = writes.map((p) => ({
+      x: wrapX ? ((p.x % w) + w) % w : p.x,
+      y: wrapY ? ((p.y % h) + h) % h : p.y,
+      index: p.index,
+    }));
+  }
+  let inBounds = placed;
   if (opts.clip) {
-    inBounds = writes.filter((p) => p.x >= 0 && p.y >= 0 && p.x < w && p.y < h);
+    inBounds = placed.filter((p) => p.x >= 0 && p.y >= 0 && p.x < w && p.y < h);
   } else {
-    const bad = writes.find((p) => p.x < 0 || p.y < 0 || p.x >= w || p.y >= h);
+    const bad = placed.find((p) => p.x < 0 || p.y < 0 || p.x >= w || p.y >= h);
     if (bad) {
       throw new UserError(
         `Pixel (${bad.x},${bad.y}) is out of bounds for the ${w}x${h} canvas. Pass clip:true to discard out-of-bounds pixels instead.`,
@@ -248,6 +271,239 @@ export function opReplaceColor(doc, p) {
   // Derived from existing pixels, so symmetry expansion would clobber the
   // mirror side; apply as-is.
   return applyWrites(doc, frame, layer, writes, { ignoreSymmetry: true });
+}
+
+// ---------------------------------------------------------------------------
+// Shading and texture
+// ---------------------------------------------------------------------------
+
+/**
+ * Group palette entries by ramp tag, each ordered dark -> light by luminance,
+ * and report each member's position so a pixel can be stepped along its ramp.
+ * @param {Doc} doc
+ * @returns {Map<number, {ramp: number[], pos: number}>} palette index -> info
+ */
+function rampPositions(doc) {
+  /** @type {Map<string, number[]>} */
+  const byTag = new Map();
+  for (let i = 1; i < doc.palette.length; i++) {
+    const tag = doc.palette[i].ramp;
+    if (!tag) continue;
+    const arr = byTag.get(tag) ?? [];
+    arr.push(i);
+    byTag.set(tag, arr);
+  }
+  /** @type {Map<number, {ramp: number[], pos: number}>} */
+  const out = new Map();
+  for (const arr of byTag.values()) {
+    arr.sort((a, b) => luminance(doc.palette[a]) - luminance(doc.palette[b]) || a - b);
+    arr.forEach((idx, pos) => out.set(idx, { ramp: arr, pos }));
+  }
+  return out;
+}
+
+/**
+ * Nearest palette index to `fromIndex`'s color shifted in lightness by
+ * `deltaSteps` ramp-steps (~0.13 L each), restricted to colors that actually
+ * lie in that direction. Returns `fromIndex` when nothing lies that way.
+ * @param {Doc} doc
+ * @param {number} fromIndex
+ * @param {number} deltaSteps signed; negative darkens
+ * @returns {number}
+ */
+function nearestShade(doc, fromIndex, deltaSteps) {
+  const base = doc.palette[fromIndex];
+  const { h, s, l } = rgbToHsl(base.r, base.g, base.b);
+  const rgb = hslToRgb(h, s, Math.max(0, Math.min(1, l + 0.13 * deltaSteps)));
+  /** @type {Color} */
+  const target = { ...rgb, a: 255 };
+  const lb = luminance(base);
+  let best = fromIndex;
+  let bestD = Infinity;
+  for (let p = 1; p < doc.palette.length; p++) {
+    if (p === fromIndex) continue;
+    const cand = doc.palette[p];
+    const lc = luminance(cand);
+    if (deltaSteps < 0 && lc >= lb) continue;
+    if (deltaSteps > 0 && lc <= lb) continue;
+    const d = deltaE(cand, target);
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  return best;
+}
+
+/**
+ * Darken or lighten existing pixels. In `ramp`/`auto` mode a pixel whose color
+ * belongs to a ramp moves along it; otherwise (`nearest`/`auto`) the pixel
+ * snaps to the closest palette color in the requested direction.
+ * @param {Doc} doc
+ * @param {{frame?: number, layer?: string, region?: RegionSpec, direction: 'darker'|'lighter', steps?: number, mode?: 'ramp'|'nearest'|'auto'}} p
+ * @returns {EditResult & {skipped: number}}
+ */
+export function opShade(doc, p) {
+  const steps = p.steps ?? 1;
+  check(Number.isInteger(steps) && steps >= 1 && steps <= 16, `shade steps must be 1-16; got ${steps}.`);
+  const sign = p.direction === 'lighter' ? 1 : -1;
+  const mode = p.mode ?? 'auto';
+  const frame = resolveFrame(doc, p.frame);
+  const layer = resolveLayer(doc, p.layer);
+  const cel = getCel(doc, frame, layer.id);
+  const mask = p.region ? resolveRegion(doc, p.region).mask : null;
+  const ramps = mode === 'nearest' ? null : rampPositions(doc);
+  /** @type {Write[]} */
+  const writes = [];
+  let skipped = 0;
+  for (let y = 0; y < doc.height; y++) {
+    for (let x = 0; x < doc.width; x++) {
+      const i = y * doc.width + x;
+      const c = cel[i];
+      if (c === 0 || (mask && !mask[i])) continue;
+      let target = -1;
+      const info = ramps?.get(c);
+      if (info) {
+        target = info.ramp[Math.max(0, Math.min(info.ramp.length - 1, info.pos + sign * steps))];
+      } else if (mode !== 'ramp') {
+        target = nearestShade(doc, c, sign * steps);
+      }
+      if (target < 0 || target === c) { skipped++; continue; }
+      writes.push({ x, y, index: target });
+    }
+  }
+  // Derived from existing pixels; symmetry expansion would clobber mirrors.
+  const res = applyWrites(doc, frame, layer, writes, { ignoreSymmetry: true });
+  return { ...res, skipped };
+}
+
+/**
+ * Fill a region with an ordered-dither gradient between two palette indices.
+ * `t` runs 0 (from) to 1 (to) along the chosen axis; a Bayer threshold map
+ * turns the continuous ramp into a stable two-tone dither.
+ * @param {Doc} doc
+ * @param {{frame?: number, layer?: string, region: RegionSpec, from: number, to: number, axis?: 'horizontal'|'vertical'|'radial', pattern?: 'bayer'|'checker'} & WriteOpts} p
+ * @returns {EditResult}
+ */
+export function opDitherGradient(doc, p) {
+  checkPaletteIndex(doc, p.from, true);
+  checkPaletteIndex(doc, p.to, true);
+  const { mask, bbox } = resolveRegion(doc, p.region);
+  const axis = p.axis ?? 'horizontal';
+  const matrix = p.pattern === 'checker' ? BAYER2 : BAYER4;
+  const m = matrix.length;
+  const denom = m * m;
+  const cx = bbox.x + (bbox.w - 1) / 2;
+  const cy = bbox.y + (bbox.h - 1) / 2;
+  const maxR = Math.max(1e-6, Math.hypot((bbox.w - 1) / 2, (bbox.h - 1) / 2));
+  /** @type {Write[]} */
+  const writes = [];
+  for (let y = bbox.y; y < bbox.y + bbox.h; y++) {
+    for (let x = bbox.x; x < bbox.x + bbox.w; x++) {
+      if (!mask[y * doc.width + x]) continue;
+      let t;
+      if (axis === 'vertical') t = bbox.h > 1 ? (y - bbox.y) / (bbox.h - 1) : 0;
+      else if (axis === 'radial') t = Math.hypot(x - cx, y - cy) / maxR;
+      else t = bbox.w > 1 ? (x - bbox.x) / (bbox.w - 1) : 0;
+      const threshold = (matrix[y % m][x % m] + 0.5) / denom;
+      writes.push({ x, y, index: t >= threshold ? p.to : p.from });
+    }
+  }
+  return applyWrites(doc, resolveFrame(doc, p.frame), resolveLayer(doc, p.layer), writes, p);
+}
+
+/**
+ * Randomly scatter pixels from a palette-index set across a region, at the
+ * given coverage density. Deterministic for a given seed so the grain can be
+ * reproduced. `weights` biases which indices are chosen.
+ * @param {Doc} doc
+ * @param {{frame?: number, layer?: string, region: RegionSpec, indices: number[], density?: number, seed?: number, weights?: number[]} & WriteOpts} p
+ * @returns {EditResult}
+ */
+export function opScatter(doc, p) {
+  check(Array.isArray(p.indices) && p.indices.length >= 1, 'scatter needs at least one palette index.');
+  for (const idx of p.indices) {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= doc.palette.length) {
+      throw new UserError(`scatter index ${idx} is invalid; the palette has ${doc.palette.length} entries (0-${doc.palette.length - 1}).`);
+    }
+  }
+  const density = p.density ?? 0.5;
+  check(density >= 0 && density <= 1, `scatter density must be 0-1; got ${density}.`);
+  if (p.weights) {
+    check(p.weights.length === p.indices.length, `weights length (${p.weights.length}) must match indices length (${p.indices.length}).`);
+  }
+  const { mask } = resolveRegion(doc, p.region);
+  const rng = mulberry32((p.seed ?? 0) >>> 0);
+  /** @type {Write[]} */
+  const writes = [];
+  // Row-major over the whole canvas so the seeded sequence is position-stable.
+  for (let y = 0; y < doc.height; y++) {
+    for (let x = 0; x < doc.width; x++) {
+      if (!mask[y * doc.width + x]) continue;
+      const hit = rng() < density;
+      const which = rng(); // consume regardless, so density never shifts the stream
+      if (!hit) continue;
+      writes.push({ x, y, index: p.indices[weightedPick(which, p.indices.length, p.weights)] });
+    }
+  }
+  return applyWrites(doc, resolveFrame(doc, p.frame), resolveLayer(doc, p.layer), writes, p);
+}
+
+// ---------------------------------------------------------------------------
+// Image import
+// ---------------------------------------------------------------------------
+
+/**
+ * Import an external PNG onto the canvas: resample to width x height (default
+ * native size), map to the document palette (optionally extending it with
+ * median-cut colors), then either write it to a layer at (x,y) or store it as
+ * a named stamp.
+ * @param {Doc} doc
+ * @param {{pngBytes: Buffer, x?: number, y?: number, width?: number, height?: number, palette?: 'document'|'extend', maxColors?: number, dither?: 'none'|'ordered', frame?: number, layer?: string, asStamp?: string, skipTransparent?: boolean, clip?: boolean}} p
+ * @returns {EditResult & {w: number, h: number, extended: number, asStamp?: string}}
+ */
+export function opImportImage(doc, p) {
+  const { w: sw, h: sh, rgba: srcRgba } = decodePng(p.pngBytes);
+  const tw = p.width ?? sw;
+  const th = p.height ?? sh;
+  check(
+    Number.isInteger(tw) && Number.isInteger(th) && tw >= 1 && th >= 1 && tw <= MAX_DIM && th <= MAX_DIM,
+    `Import size must be between 1x1 and ${MAX_DIM}x${MAX_DIM}; got ${tw}x${th}.`,
+  );
+  const rgba = tw === sw && th === sh ? srcRgba : boxResample(srcRgba, sw, sh, tw, th);
+  let extended = 0;
+  if ((p.palette ?? 'document') === 'extend') {
+    const colors = medianCut(rgba, p.maxColors ?? 16);
+    check(
+      doc.palette.length + colors.length <= MAX_PALETTE,
+      `extend would add ${colors.length} colors but the palette has ${doc.palette.length} of ${MAX_PALETTE} entries. Lower max_colors or use palette:'document'.`,
+    );
+    for (const [r, g, b] of colors) doc.palette.push({ r, g, b, a: 255 });
+    extended = colors.length;
+  }
+  const indices = mapToPalette(rgba, tw, th, doc.palette, { dither: p.dither });
+  if (p.asStamp) {
+    const stampMask = new Uint8Array(tw * th);
+    for (let i = 0; i < tw * th; i++) stampMask[i] = indices[i] !== 0 ? 1 : 0;
+    doc.stamps.set(p.asStamp, { w: tw, h: th, data: Uint8Array.from(indices), mask: stampMask });
+    return { changed: 0, bbox: null, w: tw, h: th, extended, asStamp: p.asStamp };
+  }
+  const x = p.x ?? 0;
+  const y = p.y ?? 0;
+  const skip = p.skipTransparent ?? true;
+  if (!p.clip && (x < 0 || y < 0 || x + tw > doc.width || y + th > doc.height)) {
+    throw new UserError(
+      `The ${tw}x${th} image placed at (${x},${y}) extends outside the ${doc.width}x${doc.height} canvas. Move it or pass clip:true.`,
+    );
+  }
+  /** @type {Write[]} */
+  const writes = [];
+  for (let gy = 0; gy < th; gy++) {
+    for (let gx = 0; gx < tw; gx++) {
+      const idx = indices[gy * tw + gx];
+      if (idx === 0 && skip) continue;
+      writes.push({ x: x + gx, y: y + gy, index: idx });
+    }
+  }
+  const res = applyWrites(doc, resolveFrame(doc, p.frame), resolveLayer(doc, p.layer), writes, { clip: p.clip, ignoreSymmetry: true });
+  return { ...res, w: tw, h: th, extended };
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +1000,60 @@ export function opGenerateRamp(doc, p) {
   const first = doc.palette.length;
   doc.palette.push(...colors);
   return { first, last: doc.palette.length - 1, name };
+}
+
+/**
+ * Mix two palette colors and write the result to a new entry (or into an
+ * existing one). The indexed-color stand-in for blending: t interpolates from
+ * color `a` (t=0) to color `b` (t=1) in sRGB, alpha included.
+ * @param {Doc} doc
+ * @param {{a: number, b: number, t?: number, name?: string, intoIndex?: number}} p
+ * @returns {number} the written index
+ */
+export function opMixPaletteColors(doc, p) {
+  checkPaletteIndex(doc, p.a, true);
+  checkPaletteIndex(doc, p.b, true);
+  const t = p.t ?? 0.5;
+  check(t >= 0 && t <= 1, `mix t must be 0-1; got ${t}.`);
+  const mixed = mixColors(doc.palette[p.a], doc.palette[p.b], t);
+  if (p.intoIndex !== undefined) {
+    checkPaletteIndex(doc, p.intoIndex);
+    const old = doc.palette[p.intoIndex];
+    doc.palette[p.intoIndex] = {
+      ...mixed,
+      ...(p.name ? { name: p.name } : old.name ? { name: old.name } : {}),
+      ...(old.ramp ? { ramp: old.ramp } : {}),
+    };
+    return p.intoIndex;
+  }
+  check(doc.palette.length < MAX_PALETTE, `The palette is full (${MAX_PALETTE} entries including transparent).`);
+  doc.palette.push({ ...mixed, ...(p.name ? { name: p.name } : {}) });
+  return doc.palette.length - 1;
+}
+
+/**
+ * Nudge a palette color in HSL space (darken/lighten via lightness, etc.),
+ * either in place or as a fresh appended entry. A fresh entry drops the
+ * source's ramp tag so it is not mistaken for a member.
+ * @param {Doc} doc
+ * @param {{index: number, lightness?: number, saturation?: number, hue?: number, asNew?: boolean, name?: string}} p
+ * @returns {number} the written index
+ */
+export function opAdjustPaletteColor(doc, p) {
+  checkPaletteIndex(doc, p.index);
+  const old = doc.palette[p.index];
+  const adjusted = adjustColor(old, { dl: p.lightness, ds: p.saturation, dh: p.hue });
+  if (p.asNew) {
+    check(doc.palette.length < MAX_PALETTE, `The palette is full (${MAX_PALETTE} entries including transparent).`);
+    doc.palette.push({ ...adjusted, ...(p.name ? { name: p.name } : {}) });
+    return doc.palette.length - 1;
+  }
+  doc.palette[p.index] = {
+    ...adjusted,
+    ...(p.name ? { name: p.name } : old.name ? { name: old.name } : {}),
+    ...(old.ramp ? { ramp: old.ramp } : {}),
+  };
+  return p.index;
 }
 
 // ---------------------------------------------------------------------------
