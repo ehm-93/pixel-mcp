@@ -12,7 +12,7 @@
     "check": "tsc -p tsconfig.json",
     "test": "node --test"
   },
-  "license": "ISC",
+  "license": "MIT-0",
   "engines": {
     "node": ">=20"
   },
