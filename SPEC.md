@@ -1,6 +1,6 @@
 # Pixel Art Tool Server: Software Specification
 
-Version 0.2 draft (revised after first live agent test: export delivery, lint waivers and rule precision, stamp/symmetry interaction, perception-vs-output split for animation tools; texturing additions: shading/blend/scatter, seamless tile mode, direct image import)
+Version 0.2 draft (revised after first live agent test: export delivery, lint waivers and rule precision, stamp/symmetry interaction, perception-vs-output split for animation tools; texturing additions: shading/blend/scatter, seamless tile mode, direct image import; ergonomics from the second test: per-project default export scale, native palette extraction)
 
 ## 1. Purpose
 
@@ -109,7 +109,7 @@ All tools take `doc_id` unless noted. All editing tools return: the operation re
 |---|---|---|
 | `create_document` | width, height, palette (list of hex or preset name) | Returns doc_id. Presets: `gameboy`, `nes`, `pico8`, `sweetie16`, `grayscale4`. |
 | `open_document` | png_or_aseprite_bytes, max_colors | Imports and quantizes if needed. |
-| `export` | format: png \| gif \| aseprite_json, scale, path?, return_base64? | Writes a real file and returns its absolute path. Destination is `path` when given, else an exports directory under the server data dir. `return_base64` additionally returns the raw bytes for callers that cannot reach the server filesystem. Exports are delivery, not perception: the response contains no rendered image, because an image in the model's context cannot be handed to a human. PNG/GIF use nearest-neighbor scaling. |
+| `export` | format: png \| gif \| aseprite_json, scale, path?, return_base64? | Writes a real file and returns its absolute path. Destination is `path` when given, else an exports directory under the server data dir. `return_base64` additionally returns the raw bytes for callers that cannot reach the server filesystem. Exports are delivery, not perception: the response contains no rendered image, because an image in the model's context cannot be handed to a human. PNG/GIF use nearest-neighbor scaling. `scale` defaults to a per-project value (built-in 4, overridable with the `PIXEL_MCP_EXPORT_SCALE` env var) so projects whose delivery target is native resolution — game textures sampled by an engine want scale 1, not an upscaled preview — set it once instead of passing it on every call. |
 | `resize_canvas` | width, height, anchor | |
 | `undo` / `redo` | steps | |
 | `describe` | none | Full document state summary: size, palette with usage counts, layers, frames, symmetry mode. |
@@ -126,6 +126,7 @@ All tools take `doc_id` unless noted. All editing tools return: the operation re
 | `replace_color` | from_index, to_index, region? | Pixel-level replace, palette untouched. |
 | `mix_palette_colors` | a, b, t, name, into_index? | Append (or overwrite) the sRGB interpolation of two palette colors. The indexed-color stand-in for blending two shades into a real third entry. |
 | `adjust_palette_color` | index, lightness, saturation, hue, as_new, name | HSL nudge of a palette color in place (all pixels using it update) or as a fresh appended variant. Saves the model from hand-computing hex for darken/lighten. |
+| `extract_palette` | png_base64, max_colors, sort | Median-cut a PNG into a list of hex colors and a swatch render, without creating a document. The colors feed straight into `create_document` or `add_palette_color`. This is the in-server way to derive a palette from a reference image: `open_document` brings in the pixels too, and pulling a palette from an external image previously meant routing through a separate quantizer. |
 
 ### 7.3 Drawing primitives
 

@@ -113,6 +113,38 @@ export function medianCut(rgba, k) {
   return [...unique.values()];
 }
 
+/**
+ * Extract a representative palette from an image's opaque pixels. When the
+ * image has no more distinct colors than `maxColors`, the exact colors are
+ * returned (most frequent first); otherwise median-cut reduces to `maxColors`.
+ * The shared core behind both `open_document` and `extract_palette`.
+ * @param {Uint8ClampedArray} rgba
+ * @param {number} maxColors
+ * @returns {{colors: Array<[number, number, number]>, distinct: number}}
+ */
+export function extractPalette(rgba, maxColors) {
+  /** @type {Map<string, number>} color -> frequency */
+  const freq = new Map();
+  for (let i = 0; i < rgba.length; i += 4) {
+    if (rgba[i + 3] < 128) continue;
+    const key = `${rgba[i]},${rgba[i + 1]},${rgba[i + 2]}`;
+    freq.set(key, (freq.get(key) ?? 0) + 1);
+  }
+  const distinct = freq.size;
+  /** @type {Array<[number, number, number]>} */
+  let colors;
+  if (distinct === 0) {
+    colors = [];
+  } else if (distinct <= maxColors) {
+    colors = [...freq.entries()]
+      .sort((x, y) => y[1] - x[1])
+      .map(([k]) => /** @type {[number, number, number]} */ (k.split(',').map(Number)));
+  } else {
+    colors = medianCut(rgba, maxColors);
+  }
+  return { colors, distinct };
+}
+
 const BAYER4 = [
   [0, 8, 2, 10],
   [12, 4, 14, 6],

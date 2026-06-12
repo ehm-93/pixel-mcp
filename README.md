@@ -50,11 +50,17 @@ on Windows, `~/Library/Application Support/pixel-mcp` on macOS,
 `PIXEL_MCP_DATA_DIR`. Undo/redo stacks and checkpoints are in-memory only,
 like a normal editor.
 
+`PIXEL_MCP_EXPORT_SCALE` sets the default `export` scale factor for the project
+(built-in 4). Set it to `1` for native-resolution delivery — game textures an
+engine samples want no upscaling — so the model needn't pass `scale` on every
+export. A per-call `scale` argument still overrides it.
+
 ## Tool surface (~60 tools)
 
 - **Lifecycle** — `create_document`, `open_document` (PNG import + quantize),
   `export` (png / gif / aseprite_json — writes a real file to a caller path or
-  `<dataDir>/exports/` and returns the path; `return_base64` for the bytes),
+  `<dataDir>/exports/` and returns the path; `return_base64` for the bytes;
+  default scale from `PIXEL_MCP_EXPORT_SCALE`),
   `resize_canvas`, `undo`, `redo`, `describe`, `list_documents`,
   `delete_document`, `set_symmetry`, `set_tile_mode`, `set_active_layer`,
   `set_active_frame`, `checkpoint`
@@ -62,7 +68,8 @@ like a normal editor.
   `remove_palette_color` (remaps pixels), `swap_palette_indices`,
   `generate_ramp` (cool shadows / warm highlights), `replace_color`,
   `mix_palette_colors` (blend two entries into a third), `adjust_palette_color`
-  (HSL nudge in place or as a new variant)
+  (HSL nudge in place or as a new variant), `extract_palette` (median-cut a PNG
+  into hex colors + a swatch, no document — feeds `create_document`)
 - **Drawing** — `set_pixels`, `line` (pixel-perfect `no_doubles`), `rect`,
   `ellipse`, `flood_fill`, `outline`, `paste_grid`
 - **Shading & texture** — `shade` (ramp-step or nearest-snap darken/lighten),

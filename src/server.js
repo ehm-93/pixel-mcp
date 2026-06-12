@@ -3,10 +3,10 @@ import nodePath from 'node:path';
 import os from 'node:os';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { MAX_GRID_TEXT, MAX_EXPORT, MAX_RENDER } from './constants.js';
+import { MAX_GRID_TEXT, MAX_EXPORT, MAX_RENDER, DEFAULT_EXPORT_SCALE } from './constants.js';
 import { UserError, check, must } from './errors.js';
-import { toHex } from './color.js';
-import { PRESET_NAMES } from './palette.js';
+import { toHex, luminance, rgbToHsl } from './color.js';
+import { PRESET_NAMES, transparentColor } from './palette.js';
 import { encodeGrid } from './grid.js';
 import { resolveRegion } from './geometry.js';
 import {
@@ -20,7 +20,7 @@ import {
   renderLint, renderReference, renderTiled, toPngB64, toPngBuffer, chrome, clampScale,
 } from './render/render.js';
 import { encodeGif } from './render/gif.js';
-import { decodePng, boxResample, medianCut, mapToPalette } from './quantize.js';
+import { decodePng, boxResample, medianCut, mapToPalette, extractPalette } from './quantize.js';
 import { runLint, ALL_RULES } from './lint.js';
 import { buildAsepriteJson } from './aseprite.js';
 import { saveDocument, deleteDocument, loadStore, saveReference } from './persist.js';
@@ -38,14 +38,48 @@ const png = (i) => ({ type: 'image', data: toPngB64(i), mimeType: 'image/png' })
 const ok = (...content) => ({ content });
 
 /**
+ * Render a horizontal strip of color swatches for a palette preview. Each cell
+ * is sized so the whole strip stays within a readable width.
+ * @param {import('./types.js').Color[]} cols opaque colors, in display order
+ * @returns {import('./types.js').Img}
+ */
+function paletteSwatch(cols) {
+  const pal = [transparentColor(), ...cols];
+  const idx = Uint8Array.from(cols.map((_, i) => i + 1));
+  const cell = Math.max(6, Math.min(32, Math.floor(480 / cols.length)));
+  return chrome(scaleNearest(imgFromIndices(idx, cols.length, 1, pal), cell));
+}
+
+/**
+ * Resolve the per-project default export scale: explicit override, then the
+ * PIXEL_MCP_EXPORT_SCALE env var, else the built-in default. Invalid values
+ * are ignored with a stderr warning rather than failing startup.
+ * @param {number | undefined} override
+ * @returns {number}
+ */
+function resolveExportScale(override) {
+  const raw = override ?? process.env.PIXEL_MCP_EXPORT_SCALE;
+  if (raw === undefined || raw === '') return DEFAULT_EXPORT_SCALE;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) {
+    console.error(
+      `pixel-mcp: ignoring invalid export scale '${raw}' (need a positive integer); using ${DEFAULT_EXPORT_SCALE}.`,
+    );
+    return DEFAULT_EXPORT_SCALE;
+  }
+  return n;
+}
+
+/**
  * Build the MCP server. When `dataDir` is given, existing documents are
  * loaded from it and every successful mutation is written through.
- * @param {{dataDir?: string, store?: Store}} [opts]
+ * @param {{dataDir?: string, store?: Store, defaultExportScale?: number}} [opts]
  * @returns {{server: McpServer, store: Store}}
  */
 export function buildServer(opts = {}) {
   const store = opts.store ?? createStore();
   const dataDir = opts.dataDir;
+  const defaultExportScale = resolveExportScale(opts.defaultExportScale);
   if (dataDir) loadStore(dataDir, store);
 
   const server = new McpServer({ name: 'pixel-mcp', version: '0.1.0' });
@@ -187,32 +221,43 @@ export function buildServer(opts = {}) {
       const { w, h, rgba } = decodePng(Buffer.from(a.png_base64, 'base64'));
       check(w <= 256 && h <= 256, `Image is ${w}x${h}; the maximum canvas is 256x256.`);
       const maxColors = a.max_colors ?? 16;
-      /** @type {Map<string, number>} color -> frequency */
-      const freq = new Map();
-      for (let i = 0; i < rgba.length; i += 4) {
-        if (rgba[i + 3] < 128) continue;
-        const key = `${rgba[i]},${rgba[i + 1]},${rgba[i + 2]}`;
-        freq.set(key, (freq.get(key) ?? 0) + 1);
-      }
-      /** @type {Array<[number, number, number]>} */
-      let colors;
-      if (freq.size <= maxColors) {
-        colors = [...freq.entries()]
-          .sort((x, y) => y[1] - x[1])
-          .map(([k]) => /** @type {[number, number, number]} */ (k.split(',').map(Number)));
-      } else {
-        colors = medianCut(rgba, maxColors);
-      }
+      const { colors, distinct } = extractPalette(rgba, maxColors);
       check(colors.length > 0, 'The image has no opaque pixels to import.');
       const hexes = colors.map(([r, g, b]) => toHex({ r, g, b, a: 255 }));
       const doc = createDocument(store, { width: w, height: h, palette: hexes });
       const indices = mapToPalette(rgba, w, h, doc.palette);
       doc.cels.set(celKey(doc.frames[0].id, doc.layers[0].id), indices);
       save(doc);
-      const quantized = freq.size > maxColors ? ` (quantized from ${freq.size} colors)` : '';
+      const quantized = distinct > maxColors ? ` (quantized from ${distinct} colors)` : '';
       return [
         text(`Imported as ${doc.id}: ${w}x${h}, ${colors.length} colors${quantized}.`),
         png(renderView(doc).img),
+      ];
+    });
+
+  reg('extract_palette',
+    "Extract a color palette from a PNG (base64) with median-cut quantization, WITHOUT creating a document. Returns a list of hex colors ready to pass to create_document(palette=[...]) (or add_palette_color), plus a swatch render so the colors are visible. Use this to pull a palette from a reference image; use open_document when you also want its pixels.",
+    {
+      png_base64: z.string().describe('PNG file content, base64-encoded'),
+      max_colors: z.number().int().min(1).max(63).optional().describe('Max colors to extract (default 16)'),
+      sort: z.enum(['luminance', 'hue']).optional().describe('Order of the returned colors and swatch (default luminance, dark to light)'),
+    },
+    (a) => {
+      const { rgba } = decodePng(Buffer.from(a.png_base64, 'base64'));
+      const maxColors = a.max_colors ?? 16;
+      const { colors, distinct } = extractPalette(rgba, maxColors);
+      check(colors.length > 0, 'The image has no opaque pixels to extract a palette from.');
+      /** @type {import('./types.js').Color[]} */
+      const cols = colors.map(([r, g, b]) => ({ r, g, b, a: 255 }));
+      if (a.sort === 'hue') cols.sort((x, y) => rgbToHsl(x.r, x.g, x.b).h - rgbToHsl(y.r, y.g, y.b).h);
+      else cols.sort((x, y) => luminance(x) - luminance(y));
+      const hexes = cols.map((c) => toHex(c));
+      const origin = distinct > maxColors
+        ? `quantized from ${distinct} distinct colors`
+        : `the image's ${distinct} distinct color${distinct === 1 ? '' : 's'}`;
+      return [
+        text(`Extracted ${hexes.length} colors (${origin}), sorted by ${a.sort ?? 'luminance'}:\n${hexes.join(' ')}\nPass these to create_document(palette=[...]), or add them one at a time with add_palette_color.`),
+        png(paletteSwatch(cols)),
       ];
     });
 
@@ -221,7 +266,7 @@ export function buildServer(opts = {}) {
     {
       doc_id: zDoc,
       format: z.enum(['png', 'gif', 'aseprite_json']),
-      scale: z.number().int().min(1).optional().describe('Nearest-neighbor scale factor (default 4; png/gif only)'),
+      scale: z.number().int().min(1).optional().describe(`Nearest-neighbor scale factor (png/gif only; default ${defaultExportScale}, set per-project with the PIXEL_MCP_EXPORT_SCALE env var)`),
       frame: zFrame,
       loop: z.boolean().optional().describe('gif only: loop forever (default true)'),
       path: z.string().optional().describe('File path to write (default: <data dir>/exports/<doc_id>.<ext>)'),
@@ -229,7 +274,7 @@ export function buildServer(opts = {}) {
     },
     (a) => {
       const doc = getDoc(store, a.doc_id);
-      const requested = a.scale ?? 4;
+      const requested = a.scale ?? defaultExportScale;
       const maxSide = Math.max(doc.width, doc.height);
       const scale = Math.min(requested, Math.max(1, Math.floor(MAX_EXPORT / maxSide)));
       const note = scale < requested ? ` Scale clamped to ${scale} to stay under ${MAX_EXPORT}px.` : '';

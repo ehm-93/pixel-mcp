@@ -13,14 +13,26 @@ function solidPngB64(w, h, [r, g, b]) {
   return PNG.sync.write(png).toString('base64');
 }
 
-/** @returns {Promise<{client: Client}>} */
-async function connect() {
+/** @param {Parameters<typeof buildServer>[0]} [opts] @returns {Promise<{client: Client}>} */
+async function connect(opts) {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const { server } = buildServer(); // no dataDir: in-memory only
+  const { server } = buildServer(opts); // no dataDir: in-memory only
   await server.connect(serverTransport);
   const client = new Client({ name: 'test', version: '0.0.0' });
   await client.connect(clientTransport);
   return { client };
+}
+
+/** @param {number} w @param {number} h @param {[number,number,number][]} cols @returns {string} base64 PNG, cols laid left to right */
+function stripePngB64(w, h, cols) {
+  const png = new PNG({ width: w, height: h });
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const [r, g, b] = cols[Math.min(cols.length - 1, Math.floor((x / w) * cols.length))];
+      png.data.set([r, g, b, 255], (y * w + x) * 4);
+    }
+  }
+  return PNG.sync.write(png).toString('base64');
 }
 
 /** @param {any} result @returns {string} */
@@ -279,4 +291,44 @@ test('unknown doc ids produce a helpful error', async () => {
   const res = await client.callTool({ name: 'describe', arguments: { doc_id: 'doc99' } });
   assert.equal(res.isError, true);
   assert.match(textOf(res), /Unknown doc_id 'doc99'/);
+});
+
+test('extract_palette pulls colors from a PNG without making a document', async () => {
+  const { client } = await connect();
+  const palette = [[200, 30, 30], [30, 200, 30], [30, 30, 200], [240, 240, 240]];
+  const res = await client.callTool({
+    name: 'extract_palette',
+    arguments: { png_base64: stripePngB64(16, 4, /** @type {any} */ (palette)), max_colors: 8 },
+  });
+  assert.equal(res.isError, undefined);
+  assert.ok(hasImage(res), 'extract_palette returns a swatch render');
+  const hexes = textOf(res).match(/#[0-9a-f]{6}/g) ?? [];
+  assert.equal(hexes.length, 4, `expected 4 distinct colors, got ${hexes.join(' ')}`);
+  // Default sort is luminance: the near-black-ish red comes before pure white.
+  assert.equal(hexes[hexes.length - 1], '#f0f0f0');
+  // No document was created -- this is the distinction from open_document.
+  const list = await client.callTool({ name: 'list_documents', arguments: {} });
+  assert.match(textOf(list), /No documents/);
+  // The extracted hexes feed straight into create_document.
+  const created = await client.callTool({
+    name: 'create_document',
+    arguments: { width: 8, height: 8, palette: hexes },
+  });
+  assert.equal(created.isError, undefined);
+  assert.match(textOf(created), /5 palette entries/); // 4 colors + transparent
+});
+
+test('export scale defaults to the per-project setting and is overridable per call', async () => {
+  const { client } = await connect({ defaultExportScale: 1 });
+  const created = await client.callTool({
+    name: 'create_document',
+    arguments: { width: 8, height: 8, palette: ['#ff0000'] },
+  });
+  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  // No scale arg -> uses the configured default of 1 (native-size delivery).
+  const def = await client.callTool({ name: 'export', arguments: { doc_id: docId, format: 'png' } });
+  assert.match(textOf(def), /at 1x \(8x8\)/);
+  // An explicit scale still wins over the project default.
+  const big = await client.callTool({ name: 'export', arguments: { doc_id: docId, format: 'png', scale: 8 } });
+  assert.match(textOf(big), /at 8x \(64x64\)/);
 });
