@@ -37,8 +37,10 @@ async function call(name, args) {
   return text;
 }
 
-console.log(await call('create_document', { width: 16, height: 16, palette: 'pico8' }));
-const docId = 'doc1';
+const created = await call('create_document', { width: 16, height: 16, palette: 'pico8' });
+console.log(created);
+const docId = /doc-[0-9a-z]+/.exec(created)?.[0];
+if (!docId) throw new Error('create_document returned no doc id');
 await call('set_symmetry', { doc_id: docId, mode: 'vertical' });
 // Block in a little skull face; symmetry does half the work.
 await call('ellipse', { doc_id: docId, cx: 7, cy: 7, rx: 6, ry: 6, index: 8, filled: true });

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { MAX_DIM, MAX_FRAMES, UNDO_DEPTH } from './constants.js';
 import { UserError, check, must } from './errors.js';
 import { buildPalette } from './palette.js';
@@ -10,7 +11,21 @@ import { buildPalette } from './palette.js';
 
 /** @returns {Store} */
 export function createStore() {
-  return { docs: new Map(), refs: new Map(), seq: 0 };
+  return { docs: new Map(), refs: new Map() };
+}
+
+/**
+ * Mint a document id. Random rather than sequential so ids minted by parallel
+ * server processes sharing a data dir cannot collide, and a doc_id stays a
+ * durable reference across sessions.
+ * @param {Store} store
+ * @returns {string}
+ */
+function newDocId(store) {
+  for (;;) {
+    const id = `doc-${(randomBytes(4).readUInt32BE(0) % 36 ** 6).toString(36).padStart(6, '0')}`;
+    if (!store.docs.has(id)) return id;
+  }
 }
 
 /**
@@ -46,7 +61,7 @@ export function createDocument(store, { width, height, palette }) {
     Number.isInteger(width) && Number.isInteger(height) && width >= 1 && height >= 1 && width <= MAX_DIM && height <= MAX_DIM,
     `Canvas size must be between 1x1 and ${MAX_DIM}x${MAX_DIM}; got ${width}x${height}.`,
   );
-  const id = `doc${++store.seq}`;
+  const id = newDocId(store);
   /** @type {Layer} */
   const layer = { id: 'L1', name: 'background', visible: true, locked: false, opacity: 255 };
   /** @type {Frame} */

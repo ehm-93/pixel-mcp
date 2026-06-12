@@ -53,6 +53,6 @@
  */
 
 /** @typedef {Pick<Doc, 'width'|'height'|'palette'|'layers'|'frames'|'cels'>} DocLike */
-/** @typedef {{ docs: Map<string, Doc>, refs: Map<string, Reference>, seq: number }} Store */
+/** @typedef {{ docs: Map<string, Doc>, refs: Map<string, Reference> }} Store */
 
 export {};

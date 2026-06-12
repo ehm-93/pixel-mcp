@@ -46,7 +46,7 @@ test('documents round-trip through disk', () => {
   assert.equal(loaded.waivers[0].note, 'test');
   assert.equal(loaded.waivers[1].mask?.length, 64);
   assert.equal(loaded.nextWaiverId, 3);
-  assert.equal(store2.seq, Number(doc.id.replace('doc', '')));
+  assert.match(doc.id, /^doc-[0-9a-z]{6}$/);
 
   fs.rmSync(dir, { recursive: true, force: true });
 });

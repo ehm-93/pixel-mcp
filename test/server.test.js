@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import { PNG } from 'pngjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -16,7 +18,7 @@ function solidPngB64(w, h, [r, g, b]) {
 /** @param {Parameters<typeof buildServer>[0]} [opts] @returns {Promise<{client: Client}>} */
 async function connect(opts) {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const { server } = buildServer(opts); // no dataDir: in-memory only
+  const { server } = buildServer(opts); // in-memory only unless opts.dataDir is set
   await server.connect(serverTransport);
   const client = new Client({ name: 'test', version: '0.0.0' });
   await client.connect(clientTransport);
@@ -55,7 +57,7 @@ test('end to end: create, draw, view, lint, animate, export', async () => {
     name: 'create_document',
     arguments: { width: 8, height: 8, palette: ['#f8e030', '#202020'] },
   });
-  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  const docId = /doc-[0-9a-z]+/.exec(textOf(created))?.[0];
   assert.ok(docId, 'create_document should return a doc id');
 
   // Block in a smiley with paste_grid and check the edit response.
@@ -155,7 +157,7 @@ test('symmetry mode mirrors drawing through the tool layer', async () => {
     name: 'create_document',
     arguments: { width: 8, height: 8, palette: ['#ff0000'] },
   });
-  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  const docId = /doc-[0-9a-z]+/.exec(textOf(created))?.[0];
   await client.callTool({ name: 'set_symmetry', arguments: { doc_id: docId, mode: 'vertical' } });
   await client.callTool({
     name: 'set_pixels',
@@ -171,7 +173,7 @@ test('paste_stamp ignores symmetry by default and warns when opted in', async ()
     name: 'create_document',
     arguments: { width: 8, height: 8, palette: ['#ff0000', '#00ff00'] },
   });
-  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  const docId = /doc-[0-9a-z]+/.exec(textOf(created))?.[0];
   // Asymmetric 2x1 stamp (a "highlight").
   await client.callTool({
     name: 'set_pixels',
@@ -205,7 +207,7 @@ test('texture, shading, tiling, and import tools work end to end', async () => {
     name: 'create_document',
     arguments: { width: 16, height: 16, palette: ['#3a2a1a', '#6a4a2a'] },
   });
-  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  const docId = /doc-[0-9a-z]+/.exec(textOf(created))?.[0];
   assert.ok(docId);
 
   // A shading ramp, then darken pixels painted with a ramp color.
@@ -318,13 +320,107 @@ test('extract_palette pulls colors from a PNG without making a document', async 
   assert.match(textOf(created), /5 palette entries/); // 4 colors + transparent
 });
 
+test('doc ids are durable references that resolve from disk across server processes', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixel-mcp-test-'));
+  // Server B connects BEFORE the document exists, so resolving the id must go
+  // through read-on-miss, not the startup load.
+  const { client: b } = await connect({ dataDir });
+  const { client: a } = await connect({ dataDir });
+
+  const created = await a.callTool({
+    name: 'create_document',
+    arguments: { width: 4, height: 4, palette: ['#ff0000'] },
+  });
+  const docId = /doc-[0-9a-z]+/.exec(textOf(created))?.[0];
+  assert.ok(docId);
+  await a.callTool({
+    name: 'set_pixels',
+    arguments: { doc_id: docId, pixels: [{ x: 1, y: 1, index: 1 }], render: false },
+  });
+
+  // B has never seen this id; it must load it from disk on first touch.
+  const desc = await b.callTool({ name: 'describe', arguments: { doc_id: docId } });
+  assert.equal(desc.isError, undefined, textOf(desc));
+  assert.match(textOf(desc), /4x4/);
+  const vt = await b.callTool({ name: 'view_text', arguments: { doc_id: docId } });
+  assert.match(textOf(vt), /\.1\.\./);
+
+  // list_documents also surfaces documents B never touched.
+  const created2 = await a.callTool({
+    name: 'create_document',
+    arguments: { width: 8, height: 8, palette: ['#00ff00'] },
+  });
+  const docId2 = /doc-[0-9a-z]+/.exec(textOf(created2))?.[0];
+  const list = await b.callTool({ name: 'list_documents', arguments: {} });
+  assert.match(textOf(list), new RegExp(String(docId2)));
+
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+test('copy_from_document composes across documents losslessly', async () => {
+  const { client } = await connect();
+  const srcCreated = await client.callTool({
+    name: 'create_document',
+    arguments: { width: 4, height: 4, palette: ['#ff0000', '#00ff00'] },
+  });
+  const srcId = /doc-[0-9a-z]+/.exec(textOf(srcCreated))?.[0];
+  await client.callTool({
+    name: 'set_pixels',
+    arguments: { doc_id: srcId, pixels: [{ x: 0, y: 0, index: 1 }, { x: 1, y: 0, index: 2 }], render: false },
+  });
+
+  // Destination already has red (at a different index) but not green.
+  const dstCreated = await client.callTool({
+    name: 'create_document',
+    arguments: { width: 8, height: 8, palette: ['#0000ff', '#ff0000'] },
+  });
+  const dstId = /doc-[0-9a-z]+/.exec(textOf(dstCreated))?.[0];
+
+  const copied = await client.callTool({
+    name: 'copy_from_document',
+    arguments: {
+      doc_id: dstId, from_doc_id: srcId,
+      region: { rect: { x: 0, y: 0, w: 2, h: 1 } }, x: 3, y: 3,
+    },
+  });
+  assert.equal(copied.isError, undefined, textOf(copied));
+  assert.match(textOf(copied), /2 pixels changed/);
+  assert.match(textOf(copied), /Palette extended by 1 color/);
+  // Red mapped to the existing entry (index 2); green appended (index 3).
+  const row = await client.callTool({
+    name: 'view_text',
+    arguments: { doc_id: dstId, region: { x: 3, y: 3, w: 2, h: 1 } },
+  });
+  assert.match(textOf(row), /23/);
+  // Source is untouched.
+  const srcDesc = await client.callTool({ name: 'describe', arguments: { doc_id: srcId } });
+  assert.match(textOf(srcDesc), /undo depth: 1/); // only its own set_pixels
+
+  // One undo step reverts pixels AND the palette extension.
+  await client.callTool({ name: 'undo', arguments: { doc_id: dstId, render: false } });
+  const dstDesc = await client.callTool({ name: 'describe', arguments: { doc_id: dstId } });
+  assert.match(textOf(dstDesc), /palette \(3\)/);
+
+  // nearest mode never grows the destination palette.
+  const nearest = await client.callTool({
+    name: 'copy_from_document',
+    arguments: {
+      doc_id: dstId, from_doc_id: srcId,
+      region: { rect: { x: 0, y: 0, w: 2, h: 1 } }, x: 3, y: 3, palette: 'nearest',
+    },
+  });
+  assert.equal(nearest.isError, undefined, textOf(nearest));
+  assert.match(textOf(nearest), /2 pixels changed/);
+  assert.doesNotMatch(textOf(nearest), /Palette extended/);
+});
+
 test('export scale defaults to the per-project setting and is overridable per call', async () => {
   const { client } = await connect({ defaultExportScale: 1 });
   const created = await client.callTool({
     name: 'create_document',
     arguments: { width: 8, height: 8, palette: ['#ff0000'] },
   });
-  const docId = /doc\d+/.exec(textOf(created))?.[0];
+  const docId = /doc-[0-9a-z]+/.exec(textOf(created))?.[0];
   // No scale arg -> uses the configured default of 1 (native-size delivery).
   const def = await client.callTool({ name: 'export', arguments: { doc_id: docId, format: 'png' } });
   assert.match(textOf(def), /at 1x \(8x8\)/);

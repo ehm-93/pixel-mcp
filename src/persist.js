@@ -153,8 +153,6 @@ export function loadStore(dataDir, store) {
       try {
         const doc = loadDocument(dataDir, entry.name);
         store.docs.set(doc.id, doc);
-        const n = Number(/^doc(\d+)$/.exec(doc.id)?.[1] ?? 0);
-        store.seq = Math.max(store.seq, n);
       } catch (e) {
         console.error(`pixel-mcp: skipping corrupt document '${entry.name}': ${e instanceof Error ? e.message : e}`);
       }
@@ -171,6 +169,25 @@ export function loadStore(dataDir, store) {
         console.error(`pixel-mcp: skipping corrupt reference '${f}': ${e instanceof Error ? e.message : e}`);
       }
     }
+  }
+}
+
+/**
+ * Load one document from disk if it exists there, for resolving a doc_id that
+ * is not in memory (e.g. minted by another server process sharing the data
+ * dir). Returns null when absent; corrupt entries warn on stderr and return
+ * null rather than throwing.
+ * @param {string} dataDir
+ * @param {string} docId
+ * @returns {Doc | null}
+ */
+export function tryLoadDocument(dataDir, docId) {
+  if (!fs.existsSync(path.join(docDir(dataDir, docId), 'document.json'))) return null;
+  try {
+    return loadDocument(dataDir, docId);
+  } catch (e) {
+    console.error(`pixel-mcp: failed to load document '${docId}': ${e instanceof Error ? e.message : e}`);
+    return null;
   }
 }
 

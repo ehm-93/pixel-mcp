@@ -1,6 +1,6 @@
 # Pixel Art Tool Server: Software Specification
 
-Version 0.2 draft (revised after first live agent test: export delivery, lint waivers and rule precision, stamp/symmetry interaction, perception-vs-output split for animation tools; texturing additions: shading/blend/scatter, seamless tile mode, direct image import; ergonomics from the second test: per-project default export scale, native palette extraction)
+Version 0.2 draft (revised after first live agent test: export delivery, lint waivers and rule precision, stamp/symmetry interaction, perception-vs-output split for animation tools; texturing additions: shading/blend/scatter, seamless tile mode, direct image import; ergonomics from the second test: per-project default export scale, native palette extraction; multi-agent additions: durable document references, cross-document compose, fan-out concurrency model)
 
 ## 1. Purpose
 
@@ -29,6 +29,10 @@ Out of scope: freeform digital painting, resolutions above 256x256, vector outpu
 ## 4. Architecture overview
 
 Single stateful server process. State is a set of open documents keyed by document ID. All edits are synchronous and atomic: a tool call either fully applies or fully fails. The server maintains an undo stack per document (minimum depth 50).
+
+Document IDs are durable references, not session handles. IDs are collision-resistant random tokens (`doc-x7k2q9`), every successful mutation is written through to disk, and a doc_id that is not in memory is resolved from disk on demand. An ID minted in one session therefore works in another session, after a restart, and — the motivating case — inside a subagent that was handed only the ID in its prompt. Undo stacks and checkpoints remain in-memory per process, like a normal editor.
+
+The concurrency model is one writer per document; parallelism happens across documents. Concurrent edits to a single document are deliberately uncoordinated (section 13): the per-document undo stack, checkpoints, stamp and selection namespaces, and active layer/frame defaults are shared by everyone touching that document, so two agents interleaving edits on one document will clobber each other's defaults and undo history. Multi-agent workflows split work into one document per agent and assemble with `copy_from_document` (section 7.4, section 12).
 
 Rendering is done server-side. The model never receives raw pixel buffers; it receives either grid text or rendered PNG images at viewing scale.
 
@@ -162,6 +166,9 @@ Regions are specified as a rect, a lasso (pixel list), or `selection` referencin
 | `mirror_region` | region, axis |
 | `shift_layer` | dx, dy, wrap: bool |
 | `clear_region` | region |
+| `copy_from_document` | from_doc_id, region?, from_layer?, from_frame?, x, y, palette: extend \| nearest |
+
+`copy_from_document` copies pixels from another document into this one, lossless in palette-index space. Source colors that exist identically in the destination palette map to those entries; unmatched colors are appended (`extend`, the default, fails past 64 entries) or snapped to the perceptually nearest existing entry (`nearest`). The source defaults to its flattened visible layers and may be any region; the source document is never modified, and the destination gets a single undo step covering both the palette extension and the pixel writes. Like `paste_stamp`, it places content and so ignores symmetry by default. This is the assembly primitive for multi-agent fan-out (section 12): subagents draw parts in their own scratch documents, then a parent composes them without the palette drift of an export/import round trip.
 
 ### 7.5 Layers
 
@@ -271,12 +278,13 @@ This section is guidance for the system prompt of the consuming agent, not serve
 5. Run `lint` before declaring any milestone done. Fix each finding or waive it with `lint_waive` so it stays waived on the next pass.
 6. Use `checkpoint` plus `view_diff` when attempting risky changes.
 7. Export with `scale` 8 or higher for human review.
+8. Fan-out (subagents): parallelize across documents, never within one. The parent creates a document per subagent (or each subagent creates its own scratch document) and the doc_id travels in the subagent prompt — IDs are durable references that resolve from disk on demand, so they work regardless of which session or process minted them. Subagents working anywhere near a shared document must pass `layer` and `frame` explicitly on every call and never call `set_active_layer`/`set_active_frame`: active defaults are per-document shared state, and `add_layer`/`add_frame` also move them as a side effect. The parent assembles results with `copy_from_document`.
 
 ## 13. Non-goals
 
 - No brush dynamics, anti-aliased tools, or layer compositing blend modes beyond normal. (Color-mixing operations are a separate matter and are supported: `dither_gradient` blends two indices spatially via dithering, and `mix_palette_colors` blends them into a new palette entry. Neither is a layer blend mode.)
 - No automatic "make it better" operations. The server provides perception and precision; judgment stays with the model.
-- No multi-user or concurrent editing.
+- No multi-user or concurrent editing of a single document. Multi-agent parallelism is supported, but across documents: one writer per document, assembled with `copy_from_document` (sections 4 and 12). Edit tokens, locking, or per-session active state to make same-document concurrent writes safe are explicitly out of scope.
 
 ## 14. Open questions
 
