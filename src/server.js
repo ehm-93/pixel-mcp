@@ -333,9 +333,10 @@ export function buildServer(opts = {}) {
     });
 
   reg('split_sprite_sheet',
-    'Split a regular PNG sprite sheet into separate pixel-mcp documents in row-major order. Supports sheet margins and spacing between cells; transparent cells are skipped by default.',
+    'Split a regular PNG sprite sheet into separate pixel-mcp documents in row-major order. Provide exactly one of png_base64 or path. Supports sheet margins and spacing between cells; transparent cells are skipped by default.',
     {
-      png_base64: z.string().describe('PNG sprite sheet content, base64-encoded'),
+      png_base64: z.string().optional().describe('PNG sprite sheet content, base64-encoded (mutually exclusive with path)'),
+      path: z.string().min(1).optional().describe('Path to a PNG on the server filesystem (mutually exclusive with png_base64)'),
       sprite_width: z.number().int().min(1).max(256),
       sprite_height: z.number().int().min(1).max(256),
       margin: z.number().int().min(0).optional().describe('Transparent or decorative border around every edge of the sheet (default 0)'),
@@ -346,7 +347,21 @@ export function buildServer(opts = {}) {
       max_colors: z.number().int().min(1).max(63).optional().describe('Maximum opaque colors in each new document (default 63; larger palettes are quantized per sprite)'),
     },
     (a) => {
-      const sheet = decodePng(Buffer.from(a.png_base64, 'base64'));
+      check((a.png_base64 !== undefined) !== (a.path !== undefined),
+        'Provide exactly one sprite sheet input: png_base64 or path.');
+      /** @type {Buffer} */
+      let inputBytes;
+      if (a.path !== undefined) {
+        const source = nodePath.resolve(a.path);
+        try {
+          inputBytes = fs.readFileSync(source);
+        } catch (e) {
+          throw new UserError(`Could not read sprite sheet at '${source}' (${e instanceof Error ? e.message : e}).`);
+        }
+      } else {
+        inputBytes = Buffer.from(a.png_base64, 'base64');
+      }
+      const sheet = decodePng(inputBytes);
       check(sheet.w <= MAX_EXPORT && sheet.h <= MAX_EXPORT,
         `Sprite sheet is ${sheet.w}x${sheet.h}; maximum is ${MAX_EXPORT}px per side.`);
       const split = splitSheet({ w: sheet.w, h: sheet.h, data: sheet.rgba }, {

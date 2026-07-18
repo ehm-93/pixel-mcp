@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PNG } from 'pngjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -106,4 +109,42 @@ test('MCP tools split a PNG into documents and pack them back into a sheet', asy
   assert.deepEqual([...output.data.subarray((1 * 7 + 4) * 4, (1 * 7 + 4) * 4 + 4)], [0, 255, 0, 255]);
   assert.deepEqual([...output.data.subarray((3 * 7 + 1) * 4, (3 * 7 + 1) * 4 + 4)], [0, 0, 255, 255]);
   assert.equal(output.data[3], 0, 'outer margin remains transparent');
+});
+
+test('split_sprite_sheet accepts a local path and rejects ambiguous inputs', async (t) => {
+  const client = await connect();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixel-mcp-sheet-test-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const inputPath = path.join(tempDir, 'sheet.png');
+  const input = new PNG({ width: 2, height: 1 });
+  setPixel(input, 0, 0, [255, 0, 255, 255]);
+  setPixel(input, 1, 0, [255, 0, 255, 255]);
+  const bytes = PNG.sync.write(input);
+  fs.writeFileSync(inputPath, bytes);
+
+  const fromPath = await client.callTool({
+    name: 'split_sprite_sheet',
+    arguments: { path: inputPath, sprite_width: 1, sprite_height: 1 },
+  });
+  assert.equal(fromPath.isError, undefined);
+  assert.match(textOf(fromPath), /2 document\(s\)/);
+
+  const both = await client.callTool({
+    name: 'split_sprite_sheet',
+    arguments: {
+      path: inputPath,
+      png_base64: bytes.toString('base64'),
+      sprite_width: 1,
+      sprite_height: 1,
+    },
+  });
+  assert.equal(both.isError, true);
+  assert.match(textOf(both), /exactly one.*png_base64 or path/i);
+
+  const neither = await client.callTool({
+    name: 'split_sprite_sheet',
+    arguments: { sprite_width: 1, sprite_height: 1 },
+  });
+  assert.equal(neither.isError, true);
+  assert.match(textOf(neither), /exactly one.*png_base64 or path/i);
 });
