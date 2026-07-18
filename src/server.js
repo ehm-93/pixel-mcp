@@ -24,6 +24,7 @@ import { decodePng, boxResample, medianCut, mapToPalette, extractPalette } from 
 import { runLint, ALL_RULES } from './lint.js';
 import { buildAsepriteJson } from './aseprite.js';
 import { saveDocument, deleteDocument, loadStore, saveReference, tryLoadDocument } from './persist.js';
+import { splitSheet, packSheet } from './spritesheet.js';
 
 /** @typedef {import('./types.js').Doc} Doc */
 /** @typedef {import('./types.js').Store} Store */
@@ -327,6 +328,104 @@ export function buildServer(opts = {}) {
       fs.mkdirSync(nodePath.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, bytes);
       const parts = [text(`Exported ${a.format} (${desc}) to ${dest} (${bytes.length} bytes).${note}`)];
+      if (a.return_base64) parts.push(text(bytes.toString('base64')));
+      return parts;
+    });
+
+  reg('split_sprite_sheet',
+    'Split a regular PNG sprite sheet into separate pixel-mcp documents in row-major order. Supports sheet margins and spacing between cells; transparent cells are skipped by default.',
+    {
+      png_base64: z.string().describe('PNG sprite sheet content, base64-encoded'),
+      sprite_width: z.number().int().min(1).max(256),
+      sprite_height: z.number().int().min(1).max(256),
+      margin: z.number().int().min(0).optional().describe('Transparent or decorative border around every edge of the sheet (default 0)'),
+      spacing: z.number().int().min(0).optional().describe('Pixels between adjacent cells (default 0)'),
+      columns: z.number().int().min(1).max(256).optional().describe('Columns to read (default: all complete columns that fit)'),
+      rows: z.number().int().min(1).max(256).optional().describe('Rows to read (default: all complete rows that fit)'),
+      skip_empty: z.boolean().optional().describe('Do not create documents for fully transparent cells (default true)'),
+      max_colors: z.number().int().min(1).max(63).optional().describe('Maximum opaque colors in each new document (default 63; larger palettes are quantized per sprite)'),
+    },
+    (a) => {
+      const sheet = decodePng(Buffer.from(a.png_base64, 'base64'));
+      check(sheet.w <= MAX_EXPORT && sheet.h <= MAX_EXPORT,
+        `Sprite sheet is ${sheet.w}x${sheet.h}; maximum is ${MAX_EXPORT}px per side.`);
+      const split = splitSheet({ w: sheet.w, h: sheet.h, data: sheet.rgba }, {
+        spriteWidth: a.sprite_width,
+        spriteHeight: a.sprite_height,
+        margin: a.margin,
+        spacing: a.spacing,
+        columns: a.columns,
+        rows: a.rows,
+      });
+      const included = split.cells.filter((cell) => !cell.empty || a.skip_empty === false);
+      check(included.length > 0,
+        'Every cell in the requested grid is fully transparent. Pass skip_empty:false to create empty documents.');
+      const maxColors = a.max_colors ?? 63;
+      const prepared = included.map((cell) => ({ cell, ...extractPalette(cell.img.data, maxColors) }));
+      /** @type {string[]} */
+      const lines = [];
+      for (const item of prepared) {
+        const hexes = item.colors.length
+          ? item.colors.map(([r, g, b]) => toHex({ r, g, b, a: 255 }))
+          : ['#000000'];
+        const doc = createDocument(store, { width: a.sprite_width, height: a.sprite_height, palette: hexes });
+        if (item.colors.length) {
+          doc.cels.set(celKey(doc.frames[0].id, doc.layers[0].id),
+            mapToPalette(item.cell.img.data, a.sprite_width, a.sprite_height, doc.palette));
+        }
+        save(doc);
+        const quantized = item.distinct > maxColors ? `, quantized ${item.distinct}->${item.colors.length} colors` : '';
+        lines.push(`[${item.cell.column},${item.cell.row}] (${item.cell.x},${item.cell.y} ${a.sprite_width}x${a.sprite_height}) -> ${doc.id}${quantized}`);
+      }
+      const skipped = split.cells.length - included.length;
+      return [text(
+        `Split ${sheet.w}x${sheet.h} sheet into ${included.length} document(s) from a ${split.columns}x${split.rows} grid` +
+        `${skipped ? `; skipped ${skipped} transparent cell(s)` : ''}.\n${lines.join('\n')}`,
+      )];
+    });
+
+  reg('pack_sprite_sheet',
+    'Pack document frames into a transparent PNG sprite sheet in row-major order and write it to disk. Sprites may have different sizes; cell dimensions default to the largest sprite. This is delivery output and returns no preview image.',
+    {
+      sprites: z.array(z.object({
+        doc_id: zDoc,
+        frame: z.number().int().min(0).optional().describe('Frame index (default: document active frame)'),
+      })).min(1).max(256),
+      columns: z.number().int().min(1).max(256).optional().describe('Columns in the sheet (default: roughly square)'),
+      cell_width: z.number().int().min(1).max(256).optional().describe('Cell width (default: widest sprite)'),
+      cell_height: z.number().int().min(1).max(256).optional().describe('Cell height (default: tallest sprite)'),
+      align: z.enum(['top_left', 'top', 'top_right', 'left', 'center', 'right', 'bottom_left', 'bottom', 'bottom_right'])
+        .optional().describe('Alignment of smaller sprites within their cells (default top_left)'),
+      margin: z.number().int().min(0).optional().describe('Transparent border around the sheet (default 0)'),
+      spacing: z.number().int().min(0).optional().describe('Transparent pixels between cells (default 0)'),
+      path: z.string().optional().describe('Output path (default: a unique PNG in the exports directory)'),
+      return_base64: z.boolean().optional().describe('Also return the PNG bytes as base64 text (default false)'),
+    },
+    (a) => {
+      const sprites = a.sprites.map((/** @type {{doc_id: string, frame?: number}} */ spec) => {
+        const doc = fetchDoc(spec.doc_id);
+        const frame = resolveFrame(doc, spec.frame);
+        return { img: compositeDoc(doc, frame), label: `${doc.id} frame ${frame}` };
+      });
+      const packed = packSheet(sprites, {
+        columns: a.columns,
+        cellWidth: a.cell_width,
+        cellHeight: a.cell_height,
+        align: a.align,
+        margin: a.margin,
+        spacing: a.spacing,
+      });
+      const bytes = toPngBuffer(packed.img);
+      const exportsDir = dataDir ? nodePath.join(dataDir, 'exports') : nodePath.join(os.tmpdir(), 'pixel-mcp-exports');
+      const defaultName = `spritesheet-${Date.now().toString(36)}-${process.hrtime.bigint().toString(36).slice(-6)}.png`;
+      const dest = nodePath.resolve(a.path ?? nodePath.join(exportsDir, defaultName));
+      fs.mkdirSync(nodePath.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, bytes);
+      const layout = packed.placements.map((p, i) => `${i}: ${p.label} -> (${p.x},${p.y} ${p.w}x${p.h})`).join('\n');
+      const parts = [text(
+        `Packed ${sprites.length} sprite(s) into ${packed.img.w}x${packed.img.h} PNG ` +
+        `(${packed.columns}x${packed.rows} grid, ${packed.cellWidth}x${packed.cellHeight} cells) to ${dest} (${bytes.length} bytes).\n${layout}`,
+      )];
       if (a.return_base64) parts.push(text(bytes.toString('base64')));
       return parts;
     });

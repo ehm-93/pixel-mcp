@@ -61,6 +61,9 @@ export. A per-call `scale` argument still overrides it.
   `export` (png / gif / aseprite_json — writes a real file to a caller path or
   `<dataDir>/exports/` and returns the path; `return_base64` for the bytes;
   default scale from `PIXEL_MCP_EXPORT_SCALE`),
+  `split_sprite_sheet` (regular PNG grid to separate documents),
+  `pack_sprite_sheet` (document frames to a transparent PNG sheet with layout
+  metadata),
   `resize_canvas`, `undo`, `redo`, `describe`, `list_documents`,
   `delete_document`, `set_symmetry`, `set_tile_mode`, `set_active_layer`,
   `set_active_frame`, `checkpoint`
