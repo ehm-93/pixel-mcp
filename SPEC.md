@@ -112,7 +112,7 @@ All tools take `doc_id` unless noted. All editing tools return: the operation re
 | Tool | Parameters | Behavior |
 |---|---|---|
 | `create_document` | width, height, palette (list of hex or preset name) | Returns doc_id. Presets: `gameboy`, `nes`, `pico8`, `sweetie16`, `grayscale4`. |
-| `open_document` | png_or_aseprite_bytes, max_colors | Imports and quantizes if needed. |
+| `open_document` | png_base64 or path, max_colors | Imports a PNG and quantizes if needed. Exactly one image input is required; relative paths resolve against the server working directory. |
 | `export` | format: png \| gif \| aseprite_json, scale, path?, return_base64? | Writes a real file and returns its absolute path. Destination is `path` when given, else an exports directory under the server data dir. `return_base64` additionally returns the raw bytes for callers that cannot reach the server filesystem. Exports are delivery, not perception: the response contains no rendered image, because an image in the model's context cannot be handed to a human. PNG/GIF use nearest-neighbor scaling. `scale` defaults to a per-project value (built-in 4, overridable with the `PIXEL_MCP_EXPORT_SCALE` env var) so projects whose delivery target is native resolution — game textures sampled by an engine want scale 1, not an upscaled preview — set it once instead of passing it on every call. |
 | `resize_canvas` | width, height, anchor | |
 | `undo` / `redo` | steps | |
@@ -130,7 +130,7 @@ All tools take `doc_id` unless noted. All editing tools return: the operation re
 | `replace_color` | from_index, to_index, region? | Pixel-level replace, palette untouched. |
 | `mix_palette_colors` | a, b, t, name, into_index? | Append (or overwrite) the sRGB interpolation of two palette colors. The indexed-color stand-in for blending two shades into a real third entry. |
 | `adjust_palette_color` | index, lightness, saturation, hue, as_new, name | HSL nudge of a palette color in place (all pixels using it update) or as a fresh appended variant. Saves the model from hand-computing hex for darken/lighten. |
-| `extract_palette` | png_base64, max_colors, sort | Median-cut a PNG into a list of hex colors and a swatch render, without creating a document. The colors feed straight into `create_document` or `add_palette_color`. This is the in-server way to derive a palette from a reference image: `open_document` brings in the pixels too, and pulling a palette from an external image previously meant routing through a separate quantizer. |
+| `extract_palette` | png_base64 or path, max_colors, sort | Median-cut a PNG into a list of hex colors and a swatch render, without creating a document. The colors feed straight into `create_document` or `add_palette_color`. This is the in-server way to derive a palette from a reference image: `open_document` brings in the pixels too, and pulling a palette from an external image previously meant routing through a separate quantizer. |
 
 ### 7.3 Drawing primitives
 
@@ -148,7 +148,7 @@ All accept `layer_id` (default: active layer) and respect document symmetry mode
 | `shade` | region?, direction: darker \| lighter, steps, mode: ramp \| nearest \| auto. Recolor existing pixels lighter or darker. |
 | `dither_gradient` | region, from_index, to_index, axis: horizontal \| vertical \| radial, pattern: bayer \| checker. Ordered-dither gradient between two palette colors. |
 | `scatter` | region, indices, density, seed, weights?. Stochastic grain: scatter pixels from an index set across a region at a coverage fraction. |
-| `import_image` | png, x, y, width?, height?, palette: document \| extend, dither?, to_layer?, as_stamp?. Drop an external PNG onto the canvas. |
+| `import_image` | png_base64 or path, x, y, width?, height?, palette: document \| extend, dither?, to_layer?, as_stamp?. Drop an external PNG onto the canvas. |
 
 `paste_grid` is the workhorse for initial block-in: the model drafts a region as text and writes it in one call.
 
@@ -189,7 +189,7 @@ Regions are specified as a rect, a lasso (pixel list), or `selection` referencin
 
 | Tool | Parameters | Behavior |
 |---|---|---|
-| `load_reference` | image_bytes, ref_id | Stores a reference image. |
+| `load_reference` | png_base64 or path, ref_id | Stores a reference image. |
 | `quantize_reference` | ref_id, width, height, palette: document \| auto, dither: none \| ordered | Downsamples and palette-maps the reference. Returns grid text and render. Can write directly to a layer with `to_layer`. |
 | `view_reference` | ref_id, beside_canvas: bool | Renders the reference next to the current canvas at matched display size. |
 

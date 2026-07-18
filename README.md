@@ -57,6 +57,10 @@ export. A per-call `scale` argument still overrides it.
 
 ## Tool surface (~60 tools)
 
+Every tool that ingests a PNG accepts exactly one of `png_base64` or `path`.
+Paths are read from the server filesystem; relative paths resolve against the
+server process's working directory. Base64 remains useful for remote clients.
+
 - **Lifecycle** — `create_document`, `open_document` (PNG import + quantize),
   `export` (png / gif / aseprite_json — writes a real file to a caller path or
   `<dataDir>/exports/` and returns the path; `return_base64` for the bytes;

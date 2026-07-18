@@ -320,6 +320,53 @@ test('extract_palette pulls colors from a PNG without making a document', async 
   assert.match(textOf(created), /5 palette entries/); // 4 colors + transparent
 });
 
+test('PNG input tools accept files from the server filesystem', async (t) => {
+  const { client } = await connect();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixel-mcp-png-input-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const imagePath = path.join(tempDir, 'source.png');
+  fs.writeFileSync(imagePath, Buffer.from(solidPngB64(4, 4, [180, 40, 200]), 'base64'));
+
+  const opened = await client.callTool({
+    name: 'open_document', arguments: { path: imagePath, max_colors: 4 },
+  });
+  assert.equal(opened.isError, undefined);
+  assert.match(textOf(opened), /Imported as doc-/);
+
+  const palette = await client.callTool({
+    name: 'extract_palette', arguments: { path: imagePath, max_colors: 4 },
+  });
+  assert.equal(palette.isError, undefined);
+  assert.match(textOf(palette), /#b428c8/);
+
+  const created = await client.callTool({
+    name: 'create_document', arguments: { width: 4, height: 4, palette: ['#000000'] },
+  });
+  const docId = /doc-[0-9a-z]+/.exec(textOf(created))?.[0];
+  assert.ok(docId);
+  const imported = await client.callTool({
+    name: 'import_image', arguments: { doc_id: docId, path: imagePath, palette: 'extend' },
+  });
+  assert.equal(imported.isError, undefined);
+  assert.match(textOf(imported), /Palette extended by 1 color/);
+
+  const loaded = await client.callTool({
+    name: 'load_reference', arguments: { ref_id: 'path-ref', path: imagePath },
+  });
+  assert.equal(loaded.isError, undefined);
+  assert.match(textOf(loaded), /Reference 'path-ref' loaded \(4x4\)/);
+  const viewed = await client.callTool({
+    name: 'view_reference', arguments: { ref_id: 'path-ref' },
+  });
+  assert.ok(hasImage(viewed));
+
+  const missing = await client.callTool({
+    name: 'open_document', arguments: { path: path.join(tempDir, 'missing.png') },
+  });
+  assert.equal(missing.isError, true);
+  assert.match(textOf(missing), /Could not read PNG input/);
+});
+
 test('doc ids are durable references that resolve from disk across server processes', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixel-mcp-test-'));
   // Server B connects BEFORE the document exists, so resolving the id must go

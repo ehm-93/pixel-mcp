@@ -72,6 +72,26 @@ function resolveExportScale(override) {
 }
 
 /**
+ * Read a PNG tool input from exactly one transport. Relative paths resolve
+ * against the server process's working directory.
+ * @param {{png_base64?: string, path?: string}} input
+ * @returns {Buffer}
+ */
+function readPngInput(input) {
+  check((input.png_base64 !== undefined) !== (input.path !== undefined),
+    'Provide exactly one PNG input: png_base64 or path.');
+  if (input.path !== undefined) {
+    const source = nodePath.resolve(input.path);
+    try {
+      return fs.readFileSync(source);
+    } catch (e) {
+      throw new UserError(`Could not read PNG input at '${source}' (${e instanceof Error ? e.message : e}).`);
+    }
+  }
+  return Buffer.from(must(input.png_base64, 'PNG base64 input is missing.'), 'base64');
+}
+
+/**
  * Build the MCP server. When `dataDir` is given, existing documents are
  * loaded from it and every successful mutation is written through.
  * @param {{dataDir?: string, store?: Store, defaultExportScale?: number}} [opts]
@@ -145,6 +165,10 @@ export function buildServer(opts = {}) {
   const zRender = z.boolean().optional().describe('Include a render of the change (default true)');
   const zClip = z.boolean().optional().describe('Silently discard out-of-bounds pixels instead of rejecting (default false)');
   const zIgnoreSym = z.boolean().optional().describe('Skip symmetry mirroring for this call (default false)');
+  const pngInputShape = {
+    png_base64: z.string().optional().describe('PNG file content, base64-encoded (mutually exclusive with path)'),
+    path: z.string().min(1).optional().describe('Path to a PNG on the server filesystem (mutually exclusive with png_base64)'),
+  };
   const zRect = z.object({
     x: z.number().int(), y: z.number().int(),
     w: z.number().int().min(1), h: z.number().int().min(1),
@@ -234,13 +258,13 @@ export function buildServer(opts = {}) {
     });
 
   reg('open_document',
-    'Import a PNG image (base64) as a new document, quantizing to at most max_colors colors. Max 256x256.',
+    'Import a PNG image as a new document from exactly one of png_base64 or path, quantizing to at most max_colors colors. Max 256x256.',
     {
-      png_base64: z.string().describe('PNG file content, base64-encoded'),
+      ...pngInputShape,
       max_colors: z.number().int().min(1).max(63).optional().describe('Max palette colors (default 16)'),
     },
     (a) => {
-      const { w, h, rgba } = decodePng(Buffer.from(a.png_base64, 'base64'));
+      const { w, h, rgba } = decodePng(readPngInput(a));
       check(w <= 256 && h <= 256, `Image is ${w}x${h}; the maximum canvas is 256x256.`);
       const maxColors = a.max_colors ?? 16;
       const { colors, distinct } = extractPalette(rgba, maxColors);
@@ -258,14 +282,14 @@ export function buildServer(opts = {}) {
     });
 
   reg('extract_palette',
-    "Extract a color palette from a PNG (base64) with median-cut quantization, WITHOUT creating a document. Returns a list of hex colors ready to pass to create_document(palette=[...]) (or add_palette_color), plus a swatch render so the colors are visible. Use this to pull a palette from a reference image; use open_document when you also want its pixels.",
+    "Extract a color palette from a PNG supplied as exactly one of png_base64 or path, with median-cut quantization, WITHOUT creating a document. Returns a list of hex colors ready to pass to create_document(palette=[...]) (or add_palette_color), plus a swatch render so the colors are visible. Use this to pull a palette from a reference image; use open_document when you also want its pixels.",
     {
-      png_base64: z.string().describe('PNG file content, base64-encoded'),
+      ...pngInputShape,
       max_colors: z.number().int().min(1).max(63).optional().describe('Max colors to extract (default 16)'),
       sort: z.enum(['luminance', 'hue']).optional().describe('Order of the returned colors and swatch (default luminance, dark to light)'),
     },
     (a) => {
-      const { rgba } = decodePng(Buffer.from(a.png_base64, 'base64'));
+      const { rgba } = decodePng(readPngInput(a));
       const maxColors = a.max_colors ?? 16;
       const { colors, distinct } = extractPalette(rgba, maxColors);
       check(colors.length > 0, 'The image has no opaque pixels to extract a palette from.');
@@ -335,8 +359,7 @@ export function buildServer(opts = {}) {
   reg('split_sprite_sheet',
     'Split a regular PNG sprite sheet into separate pixel-mcp documents in row-major order. Provide exactly one of png_base64 or path. Supports sheet margins and spacing between cells; transparent cells are skipped by default.',
     {
-      png_base64: z.string().optional().describe('PNG sprite sheet content, base64-encoded (mutually exclusive with path)'),
-      path: z.string().min(1).optional().describe('Path to a PNG on the server filesystem (mutually exclusive with png_base64)'),
+      ...pngInputShape,
       sprite_width: z.number().int().min(1).max(256),
       sprite_height: z.number().int().min(1).max(256),
       margin: z.number().int().min(0).optional().describe('Transparent or decorative border around every edge of the sheet (default 0)'),
@@ -347,21 +370,7 @@ export function buildServer(opts = {}) {
       max_colors: z.number().int().min(1).max(63).optional().describe('Maximum opaque colors in each new document (default 63; larger palettes are quantized per sprite)'),
     },
     (a) => {
-      check((a.png_base64 !== undefined) !== (a.path !== undefined),
-        'Provide exactly one sprite sheet input: png_base64 or path.');
-      /** @type {Buffer} */
-      let inputBytes;
-      if (a.path !== undefined) {
-        const source = nodePath.resolve(a.path);
-        try {
-          inputBytes = fs.readFileSync(source);
-        } catch (e) {
-          throw new UserError(`Could not read sprite sheet at '${source}' (${e instanceof Error ? e.message : e}).`);
-        }
-      } else {
-        inputBytes = Buffer.from(a.png_base64, 'base64');
-      }
-      const sheet = decodePng(inputBytes);
+      const sheet = decodePng(readPngInput(a));
       check(sheet.w <= MAX_EXPORT && sheet.h <= MAX_EXPORT,
         `Sprite sheet is ${sheet.w}x${sheet.h}; maximum is ${MAX_EXPORT}px per side.`);
       const split = splitSheet({ w: sheet.w, h: sheet.h, data: sheet.rgba }, {
@@ -810,10 +819,10 @@ export function buildServer(opts = {}) {
     });
 
   reg('import_image',
-    "Import an external PNG onto the canvas. Resamples to width x height (default native size), maps to the document palette ('document') or extends the palette with median-cut colors ('extend'), then writes it to a layer at (x,y). With as_stamp it is stored as a named stamp instead (place later with paste_stamp). Unlike open_document (new doc) this drops pixels into the current canvas.",
+    "Import an external PNG supplied as exactly one of png_base64 or path onto the canvas. Resamples to width x height (default native size), maps to the document palette ('document') or extends the palette with median-cut colors ('extend'), then writes it to a layer at (x,y). With as_stamp it is stored as a named stamp instead (place later with paste_stamp). Unlike open_document (new doc) this drops pixels into the current canvas.",
     {
       doc_id: zDoc,
-      png_base64: z.string().describe('PNG file content, base64-encoded'),
+      ...pngInputShape,
       x: z.number().int().optional().describe('Left edge to place at (default 0)'),
       y: z.number().int().optional().describe('Top edge to place at (default 0)'),
       width: z.number().int().min(1).max(256).optional().describe('Resample width (default native)'),
@@ -830,8 +839,9 @@ export function buildServer(opts = {}) {
     },
     (a) => {
       const doc = fetchDoc(a.doc_id);
+      const pngBytes = readPngInput(a);
       const res = withEdit(doc, () => edits.opImportImage(doc, {
-        pngBytes: Buffer.from(a.png_base64, 'base64'),
+        pngBytes,
         x: a.x, y: a.y, width: a.width, height: a.height,
         palette: a.palette, maxColors: a.max_colors, dither: a.dither,
         layer: a.layer, frame: a.frame, asStamp: a.as_stamp,
@@ -1236,10 +1246,10 @@ export function buildServer(opts = {}) {
   // References
   // --------------------------------------------------------------------------
 
-  reg('load_reference', 'Store a reference image (PNG, base64) under an id for quantizing or side-by-side viewing.',
-    { ref_id: z.string(), png_base64: z.string() },
+  reg('load_reference', 'Store a reference PNG supplied as exactly one of png_base64 or path under an id for quantizing or side-by-side viewing.',
+    { ref_id: z.string(), ...pngInputShape },
     (a) => {
-      const bytes = Buffer.from(a.png_base64, 'base64');
+      const bytes = readPngInput(a);
       const { w, h, rgba } = decodePng(bytes);
       store.refs.set(a.ref_id, { w, h, rgba });
       if (dataDir) saveReference(dataDir, a.ref_id, bytes);
